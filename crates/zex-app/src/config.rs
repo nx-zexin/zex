@@ -111,6 +111,48 @@ pub struct FileConfig {
     /// 用户这一下回答的是"准不准这个应用碰剪贴板"，没道理拆两次问。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub clipboard_grants: BTreeMap<String, bool>,
+    /// 外观：明暗跟着谁走、用哪套主题。
+    #[serde(default)]
+    pub theme: ThemePrefs,
+}
+
+/// 外观偏好。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ThemePrefs {
+    /// 明暗从哪来：`system`（默认，跟系统）、`light`、`dark`。
+    ///
+    /// 用字符串而不是枚举：配置是给人手改的，写错一个词应该是
+    /// "忽略这一项、退回跟系统"，而不是整个配置文件解析失败。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// 用哪套主题（按 `name` 匹配 `~/.zex/themes/*.json`）。
+    ///
+    /// 不填或找不到就用内置那两套。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ThemePrefs {
+    /// 明暗模式。认不出来的值当"跟系统"处理。
+    pub fn mode(&self) -> ThemeModePref {
+        match self.mode.as_deref() {
+            Some("light") => ThemeModePref::Light,
+            Some("dark") => ThemeModePref::Dark,
+            _ => ThemeModePref::System,
+        }
+    }
+}
+
+/// 明暗来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeModePref {
+    /// 跟随系统外观（默认）。
+    #[default]
+    System,
+    /// 固定浅色。
+    Light,
+    /// 固定深色。
+    Dark,
 }
 
 /// 解析后的运行时配置。

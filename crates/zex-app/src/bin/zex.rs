@@ -786,6 +786,40 @@ impl ChatView {
         })
         .detach();
 
+        // 主题热加载：改了 ~/.zex/themes/ 里的文件，界面当场跟着变。
+        //
+        // 只比"指纹"（文件名 + mtime + 大小），不每次全量解析：用户存盘
+        // 的那一刻指纹就变了，而空闲时这个循环只做几次 stat。
+        cx.spawn_in(window, async move |this, cx| {
+            let mut last = zex_app::theme::signature();
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1500))
+                    .await;
+                let now = zex_app::theme::signature();
+                if now == last {
+                    continue;
+                }
+                last = now;
+                let problems = zex_app::theme::reload();
+                let alive = this
+                    .update_in(cx, |this, window, cx| {
+                        apply_appearance(window.appearance(), cx);
+                        // 解析出的问题摆到状态栏：用户改坏了自己的主题，
+                        // 只写进日志等于没告诉他
+                        if !problems.is_empty() {
+                            this.status = problems.join("；");
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // 测试钩子：ZEX_AUTO_EXTENSION=<id> 启动后直接把那个扩展挂进右侧面板。
         //
         // 扩展开、关、加载失败这几条路都得有人跑一遍。靠截图点鼠标验证
@@ -3236,7 +3270,10 @@ fn apply_appearance(appearance: gpui::WindowAppearance, cx: &mut gpui::App) {
         appearance,
         gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
     );
-    zex_app::theme::set_palette(zex_app::theme::Palette::for_dark(dark));
+    // 明暗到底是不是跟着系统，由 `theme::apply` 里那一次判断决定
+    // （用户可能显式钉死了浅色或深色，这时候系统换了也不该动）
+    let chosen = zex_app::theme::apply(dark);
+    let dark = chosen.is_dark;
     gpui_kit::component::Theme::change(
         if dark {
             gpui_kit::component::ThemeMode::Dark
@@ -3253,10 +3290,8 @@ fn hl_theme() -> std::sync::Arc<gpui_kit::component::highlighter::HighlightTheme
     use gpui_kit::component::highlighter::HighlightTheme;
     // 深浅两套各缓存一份，而不是共用一个 OnceLock：共用的话切到深色主题时
     // 还在用浅色语法配色，浅底深字的颜色画在深底上会糊成一片。
-    static LIGHT: std::sync::OnceLock<std::sync::Arc<HighlightTheme>> =
-        std::sync::OnceLock::new();
-    static DARK: std::sync::OnceLock<std::sync::Arc<HighlightTheme>> =
-        std::sync::OnceLock::new();
+    static LIGHT: std::sync::OnceLock<std::sync::Arc<HighlightTheme>> = std::sync::OnceLock::new();
+    static DARK: std::sync::OnceLock<std::sync::Arc<HighlightTheme>> = std::sync::OnceLock::new();
     if palette().is_dark {
         DARK.get_or_init(|| std::sync::Arc::new((*HighlightTheme::default_dark()).clone()))
             .clone()
@@ -9992,6 +10027,13 @@ fn main() {
         .with_assets(ZexAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // 先按配置把主题状态装好：之后窗口建出来按系统外观定明暗时，
+            // 才知道用户要的是哪一套、明暗跟着谁走
+            let prefs = zex_app::read_file_config().unwrap_or_default().theme;
+            for problem in zex_app::theme::init(prefs) {
+                tracing::warn!(target: "zex::theme", "{problem}");
+            }
+
             // 组件库主题先按浅色装上，真正的明暗在窗口建出来之后
             // 按系统外观定（见 open_window 里的 apply_appearance）：
             // 这里拿不到窗口，也就拿不到系统外观

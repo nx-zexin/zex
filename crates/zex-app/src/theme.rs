@@ -424,6 +424,144 @@ pub fn load_dir(dir: &std::path::Path) -> (Vec<ResolvedTheme>, Vec<String>) {
     (themes, problems)
 }
 
+// ─── 运行时状态 ───
+
+use crate::config::{ThemeModePref, ThemePrefs};
+
+/// 当前生效的外观设置 + 已加载的用户主题。
+#[derive(Default)]
+struct State {
+    prefs: ThemePrefs,
+    themes: Vec<ResolvedTheme>,
+    problems: Vec<String>,
+}
+
+static STATE: OnceLock<RwLock<State>> = OnceLock::new();
+
+fn state() -> &'static RwLock<State> {
+    STATE.get_or_init(|| RwLock::new(State::default()))
+}
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    match state().write() {
+        Ok(mut guard) => f(&mut guard),
+        Err(poisoned) => f(&mut poisoned.into_inner()),
+    }
+}
+
+/// 启动时初始化：记住偏好，扫一遍主题目录。返回加载过程中发现的问题。
+pub fn init(prefs: ThemePrefs) -> Vec<String> {
+    with_state(|st| {
+        st.prefs = prefs;
+        reload_locked(st)
+    })
+}
+
+/// 重新扫主题目录（热加载和"用户点了刷新"都走这里）。返回问题列表。
+pub fn reload() -> Vec<String> {
+    with_state(reload_locked)
+}
+
+fn reload_locked(st: &mut State) -> Vec<String> {
+    let (themes, problems) = load_dir(&themes_dir());
+    st.themes = themes;
+    st.problems = problems.clone();
+    problems
+}
+
+/// 主题目录的"指纹"：文件名 + 修改时间 + 大小。
+///
+/// 热加载每秒都要问一次"变了没"，全量解析太浪费；比对指纹便宜得多，
+/// 而且能在用户存盘的瞬间就发现变化。
+pub fn signature() -> String {
+    let dir = themes_dir();
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let meta = entry.metadata().ok();
+            let mtime = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let len = meta.map(|m| m.len()).unwrap_or(0);
+            parts.push(format!(
+                "{}:{mtime}:{len}",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+            ));
+        }
+    }
+    parts.sort();
+    parts.join("|")
+}
+
+/// 当前可选的用户主题名（不含内置那两套）。
+pub fn available() -> Vec<String> {
+    match state().read() {
+        Ok(g) => g.themes.iter().map(|t| t.name.clone()).collect(),
+        Err(p) => p
+            .into_inner()
+            .themes
+            .iter()
+            .map(|t| t.name.clone())
+            .collect(),
+    }
+}
+
+/// 当前加载过程中出现的问题（颜色写错、JSON 坏掉之类）。
+pub fn problems() -> Vec<String> {
+    match state().read() {
+        Ok(g) => g.problems.clone(),
+        Err(p) => p.into_inner().problems.clone(),
+    }
+}
+
+/// 现在是哪套偏好。
+pub fn prefs() -> ThemePrefs {
+    match state().read() {
+        Ok(g) => g.prefs.clone(),
+        Err(p) => p.into_inner().prefs.clone(),
+    }
+}
+
+/// 换一套偏好（设置页改完调它），返回重新扫描时的问题。
+pub fn set_prefs(next: ThemePrefs) -> Vec<String> {
+    with_state(|st| {
+        st.prefs = next;
+        reload_locked(st)
+    })
+}
+
+/// 算出该用哪套配色，并把它设为当前。
+///
+/// `system_dark` 是窗口当前的系统外观。用户显式选了固定深浅时它以参数
+/// 身份进来但会被忽略 —— 这个判断只在这里做一次，别让调用方各判各的。
+pub fn apply(system_dark: bool) -> Palette {
+    let chosen = with_state(|st| {
+        let dark = match st.prefs.mode() {
+            ThemeModePref::Dark => true,
+            ThemeModePref::Light => false,
+            ThemeModePref::System => system_dark,
+        };
+        // 选中的主题找不到就退回内置：可能是名字写错了，也可能是那个文件
+        // 刚被删掉。都不该让界面没颜色可用
+        let picked = st
+            .prefs
+            .name
+            .as_ref()
+            .and_then(|n| st.themes.iter().find(|t| &t.name == n))
+            .map(|t| t.palette(dark));
+        picked.unwrap_or_else(|| Palette::for_dark(dark))
+    });
+    set_palette(chosen);
+    chosen
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,10 +630,9 @@ mod tests {
 
     #[test]
     fn partial_theme_only_overrides_what_it_mentions() {
-        let file: ThemeFile = serde_json::from_str(
-            r##"{ "name": "半个", "light": { "brand": "#ff0000" } }"##,
-        )
-        .expect("应该能解析");
+        let file: ThemeFile =
+            serde_json::from_str(r##"{ "name": "半个", "light": { "brand": "#ff0000" } }"##)
+                .expect("应该能解析");
         let resolved = resolve(&file);
         assert_eq!(resolved.light.brand, 0xFF0000);
         // 没写的沿用内置
@@ -553,6 +690,30 @@ mod tests {
         let (themes, problems) = load_dir(std::path::Path::new("/nonexistent/zex/themes"));
         assert!(themes.is_empty());
         assert!(problems.is_empty(), "目录不存在是正常状态，不该报警");
+    }
+
+    #[test]
+    fn loads_theme_files_and_reports_broken_ones() {
+        let dir = std::env::temp_dir().join(format!("zex-theme-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        std::fs::write(
+            dir.join("good.json"),
+            r##"{ "name": "好主题", "light": { "brand": "#112233" } }"##,
+        )
+        .expect("写文件");
+        std::fs::write(dir.join("bad.json"), "{ 这不是 json").expect("写文件");
+        // 非 json 文件应该被直接忽略，不算问题
+        std::fs::write(dir.join("note.txt"), "随手记的东西").expect("写文件");
+
+        let (themes, problems) = load_dir(&dir);
+        assert_eq!(themes.len(), 1, "只有 good.json 是一个主题");
+        assert_eq!(themes[0].name, "好主题");
+        assert_eq!(themes[0].light.brand, 0x112233);
+        assert_eq!(problems.len(), 1, "坏文件要报出来，而且只报那一个");
+        assert!(problems[0].contains("bad.json"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
