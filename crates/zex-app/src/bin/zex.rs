@@ -7766,6 +7766,128 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// 空会话的引导页。
+    ///
+    /// 新开一个会话时整片是白的：输入框在底下，但用户不知道这个框能吃多少
+    /// 东西 —— 它既能读文件、跑命令，也能把活派给几个智能体并行去做。
+    /// 与其让他去猜，不如给四句话，点一下就是一次真实的请求。
+    fn render_empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        // (卡片标题, 点下去真正发出去的那句话)
+        const SUGGESTIONS: [(&str, &str); 4] = [
+            (
+                "分析这个项目",
+                "读一遍这个仓库，说说它是做什么的、结构怎么分的、依赖有没有明显问题",
+            ),
+            (
+                "整理日志",
+                "把 /tmp 里的日志读一遍，提炼出关键报错和它们各自的原因",
+            ),
+            (
+                "跑测试并修复",
+                "跑一遍测试，把失败的用例修到通过，修完告诉我都改了什么",
+            ),
+            (
+                "写点东西",
+                "帮我起草一封邮件，语气正式但不生硬，收件人是项目负责人",
+            ),
+        ];
+
+        let mut grid = div().flex().flex_wrap().gap_2().w_full().max_w(px(620.0));
+        for (i, (title, prompt)) in SUGGESTIONS.iter().enumerate() {
+            // 两列：620 宽减去中间 8px 的间隔，一张卡正好 306
+            let prompt_owned = prompt.to_string();
+            let prompt_for_send = prompt_owned.clone();
+            grid = grid.child(
+                div()
+                    .id(ElementId::Name(format!("empty-sug-{i}").into()))
+                    .w(px(306.0))
+                    .p_3()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(rgb(BORDER_SOFT))
+                    .bg(rgb(BG_MAIN))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .cursor_pointer()
+                    .hover(|d| d.border_color(rgb(BORDER)).bg(rgb(BG_RESULT)))
+                    // 悬停/点击都只改边框底色，不加位移：卡片在网格里，
+                    // 一移位整行都跟着抖
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT))
+                            .child(*title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(18.0))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(prompt_owned),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, window, cx| {
+                            // 只填不发：直接替用户按下回车太自作主张，
+                            // 他多半还想改两个字
+                            let text = prompt_for_send.clone();
+                            this.input
+                                .update(cx, |st, cx| st.set_value(text, window, cx));
+                            let handle = this.input.focus_handle(cx);
+                            window.focus(&handle, cx);
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_5()
+            .pb(px(40.0))
+            // 上面留白比下面多：视觉重心压在输入框那一侧，
+            // 手指（和视线）自然往下走
+            .pt(px(64.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(40.0))
+                            .rounded(px(12.0))
+                            .bg(rgb(BRAND))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(BG_MAIN))
+                            .child("Z"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(21.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("今天想做点什么？"),
+                    )
+                    .child(
+                        div().text_sm().text_color(rgb(TEXT_MUTED)).child(
+                            "能读文件、跑命令、查资料，也能把活拆开交给几个智能体并行去做。",
+                        ),
+                    ),
+            )
+            .child(grid)
+            .into_any_element()
+    }
+
     fn render_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // 附件条：有东西才占位
         let mut attach_row = div().flex().items_center().gap_2().flex_wrap();
@@ -8709,14 +8831,26 @@ impl Render for ChatView {
         //
         // `CONTENT_MAX_W` 是正文的阅读上限：再宽，长段落一眼扫不完，
         // 视线要在两端来回跑
-        let feed_row = div().flex_1().min_h(px(0.0)).flex().justify_center().child(
+        // 空会话不给一片白：换成引导页。虚拟列表本身留着不动，
+        // 一旦有消息立刻回到原来的结构
+        let feed_row = if self.messages.is_empty() && self.streaming.is_none() {
             div()
-                .w_full()
-                .max_w(px(CONTENT_MAX_W))
+                .flex_1()
+                .min_h(px(0.0))
                 .flex()
-                .child(self.render_nav_rail(cx))
-                .child(feed),
-        );
+                .items_center()
+                .justify_center()
+                .child(self.render_empty_state(cx))
+        } else {
+            div().flex_1().min_h(px(0.0)).flex().justify_center().child(
+                div()
+                    .w_full()
+                    .max_w(px(CONTENT_MAX_W))
+                    .flex()
+                    .child(self.render_nav_rail(cx))
+                    .child(feed),
+            )
+        };
 
         // ─── 底部区域 ───
         let mut bottom = div().flex().flex_col().gap_3().px_8().pb_5();
