@@ -3483,7 +3483,14 @@ impl ChatView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
+                            // 失败要当场看得见：圆点够小，光靠颜色不够醒目；
+                            // 而且在"进行中"的时候失败就已经发生了，
+                            // 等整组跑完再标红，用户已经错过时机
+                            .text_color(if failed > 0 {
+                                rgb(DANGER)
+                            } else {
+                                rgb(TEXT_MUTED)
+                            })
                             .child(if done < total {
                                 format!("进行中 {done}/{total}")
                             } else if failed > 0 {
@@ -3522,10 +3529,13 @@ impl ChatView {
                 let mut card = div()
                     .flex()
                     .flex_col()
-                    .rounded_lg()
+                    .rounded(px(10.0))
                     .border_1()
                     .border_color(rgb(BORDER_SOFT))
-                    .bg(rgb(BG_RESULT))
+                    // 底色要比主背景深一档：之前用 BG_RESULT（近白）配
+                    // 极淡边框，卡片在白底上根本"浮"不起来，看起来像
+                    // 正文里一段普通的缩进
+                    .bg(rgb(BG_TOOL))
                     .overflow_hidden()
                     .child(head);
 
