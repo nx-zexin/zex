@@ -34,6 +34,7 @@ gpui-kit.workspace = true
 # （见 src/ext_typings.rs）。版本跟着 zex-extension 钉死，免得两处不一致。
 gpui-shell = { version = "=0.9.1", default-features = false, features = ["quickjs"] }
 tokio.workspace = true
+chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-core.workspace = true

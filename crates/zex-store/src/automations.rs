@@ -432,6 +432,24 @@ impl Store {
         })
     }
 
+    /// 这个会话里还有没有没跑完的任务（排队中或执行中）。
+    ///
+    /// 自动任务的"重叠检查"靠它：上一次还没跑完，这一次就跳过，
+    /// 而不是排进队列堆出一串重复执行。
+    pub fn session_has_pending(&self, session_id: &str) -> Result<bool> {
+        self.with_conn(|c| {
+            let n: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM tasks
+                      WHERE session_id = ?1 AND status IN ('queued', 'running')",
+                    params![session_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| Error::Store(format!("查会话待办失败: {e}")))?;
+            Ok(n > 0)
+        })
+    }
+
     /// 推进到下一次，并记下这一次的结果。
     ///
     /// **必须在派发之前调用**：先推进再跑，中途崩溃最多丢一次执行；

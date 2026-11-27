@@ -18,6 +18,8 @@ pub mod ext_tools;
 pub mod ext_typings;
 pub mod log_file;
 pub mod models_dev;
+/// 自动任务的调度循环。
+pub mod scheduler;
 /// 界面配色。所有颜色从 `Palette` 取，渲染代码不写字面量。
 pub mod theme;
 /// 自绘标题栏的窗口动作（拖动 / 最大化还原）。Windows 上绕过 gpui 的两个缺陷。
@@ -644,6 +646,11 @@ pub fn spawn_core(
     let session_locks: SessionLocks = Arc::new(Mutex::new(HashMap::new()));
     let mode_cells: ModeCells = Arc::new(Mutex::new(HashMap::new()));
 
+    // 调度循环要往命令通道投任务，所以单独留一份 sender。
+    // `cmd_tx` 本身要作为句柄还给调用方
+    let scheduler_tx = cmd_tx.clone();
+    let scheduler_store = store.clone();
+
     let spawn_result = std::thread::Builder::new()
         .name("zex-core".into())
         .spawn(move || {
@@ -658,6 +665,10 @@ pub fn spawn_core(
                 }
             };
             rt.block_on(async move {
+                // 自动任务调度：起在这里而不是外面，是因为 `tokio::spawn`
+                // 必须在运行时上下文里。它活到命令通道关闭为止
+                scheduler::spawn(scheduler_store, scheduler_tx);
+
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
                         UiCommand::UserPrompt {
