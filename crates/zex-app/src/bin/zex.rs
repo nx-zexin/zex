@@ -3334,6 +3334,10 @@ impl ChatView {
                     .w_full()
                     .flex()
                     .justify_end()
+                    // 一条提问和上一轮的回复之间多留一点：一段对话
+                    // 以用户发话为界，间距要把这个界画出来。
+                    // 行内默认只有 6px（见 render 里的 with_row_style）
+                    .pt(px(18.0))
                     .child(
                         div()
                             .max_w(px(560.0))
@@ -4067,7 +4071,7 @@ impl ChatView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(0x1A1A1A).opacity(0.35))
+            .bg(rgb(TEXT).opacity(0.35))
             .child(
                 div()
                     .w(px(400.0))
@@ -5355,7 +5359,7 @@ impl ChatView {
                         );
                     // 关闭键 hover 变红，警告意味明确
                     let base = if danger {
-                        base.hover(|s| s.bg(rgb(0xE0383E)))
+                        base.hover(|s| s.bg(rgb(DANGER)))
                     } else {
                         base.hover(|s| s.bg(rgb(BG_HOVER)))
                     };
@@ -8659,7 +8663,7 @@ impl ChatView {
                 Some(ToolPreview::Command { text, .. }) => div()
                     .p_3()
                     .rounded(px(8.0))
-                    .bg(rgb(0xEFEFEC))
+                    .bg(rgb(BG_TOOL))
                     .text_sm()
                     .font_family(MONO)
                     .text_color(rgb(TEXT))
@@ -8668,7 +8672,7 @@ impl ChatView {
                 _ => div()
                     .p_3()
                     .rounded(px(8.0))
-                    .bg(rgb(0xEFEFEC))
+                    .bg(rgb(BG_TOOL))
                     .text_sm()
                     .font_family(MONO)
                     .text_color(rgb(TEXT))
