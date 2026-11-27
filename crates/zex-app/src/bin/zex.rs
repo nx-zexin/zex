@@ -8649,15 +8649,11 @@ impl ChatView {
                             },
                         );
                     }
-                    // 配置里没声明的模型也允许手填：provider 组合是用户自己写的
-                    menu.separator()
-                        .item(PopupMenuItem::new("手动输入模型名…").on_click({
-                            let view = view.clone();
-                            move |_, window, cx| {
-                                view.update(cx, |this, cx| this.begin_model_edit(window, cx))
-                                    .ok();
-                            }
-                        }))
+                    // 这里原有一个「手动输入模型名…」，去掉了：
+                    // 菜单是用来选配置里已经有的东西的，塞一个"自己打字"
+                    // 的入口进去，等于把下拉变成了输入框的开关。
+                    // 真要手填还有 `/model <名称>`（见 handle_slash）。
+                    menu
                 })
                 .into_any_element()
         };
