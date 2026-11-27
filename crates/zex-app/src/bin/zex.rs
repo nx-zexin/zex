@@ -92,6 +92,13 @@ const USER_FONT: f32 = 14.5;
 ///
 /// 再宽，长段落一眼扫不完，视线要在两端来回跑。
 const CONTENT_MAX_W: f32 = 960.0;
+/// 信息流左侧那一列定位刻度的宽度。
+///
+/// 输入框要让开这一列，才能和正文左边缘对齐 —— 所以它得是个常量，
+/// 不能在两处各写一个数字。
+const NAV_RAIL_W: f32 = 34.0;
+/// 信息流每行左右的内边距。
+const FEED_PAD_X: f32 = 32.0;
 
 /// 右侧面板默认宽度，以及拖拽的上下限。
 const DEFAULT_PANEL_WIDTH: f32 = 420.0;
@@ -1126,7 +1133,11 @@ impl ChatView {
         // 左右留出呼吸：不加这层，正文会直接贴到侧栏和窗口右边框上。
         // 上下只留 2px —— 行间距已经由 `with_row_style` 统一管着，
         // 这里再加一份就是双份空隙
-        div().px_8().py(px(2.0)).child(inner).into_any_element()
+        div()
+            .px(px(FEED_PAD_X))
+            .py(px(2.0))
+            .child(inner)
+            .into_any_element()
     }
 
     /// 正在流式输出的那条回复。
@@ -8537,7 +8548,7 @@ impl ChatView {
         let mut rail = div()
             // 左边留出间距：紧贴内容区左缘会显得像正文的一部分。
             // 宽度按"最长的条 + 这份间距"给，悬停时才不会被裁
-            .w(px(34.0))
+            .w(px(NAV_RAIL_W))
             .pl(px(10.0))
             .h_full()
             .flex_none()
@@ -8921,7 +8932,20 @@ impl Render for ChatView {
         };
 
         // ─── 底部区域 ───
-        let mut bottom = div().flex().flex_col().gap_3().px_8().pb_5();
+        //
+        // 横向边界和信息流完全一致：左边缘让开那一列刻度、再让开行内
+        // 留白，右边留同样的空白。之前它铺满了整个可用宽度，比上面
+        // 的正文宽出一大截，看着像两个不相干的界面上下叠着
+        let mut bottom = div()
+            .w_full()
+            .max_w(px(CONTENT_MAX_W))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pl(px(NAV_RAIL_W + FEED_PAD_X))
+            .pr(px(FEED_PAD_X))
+            .pb_5()
+            .mx_auto();
 
         if self.approval.is_some() {
             bottom = bottom.child(self.render_approval(cx));
@@ -9016,7 +9040,10 @@ impl Render for ChatView {
                     });
                     // 工作台模式下不需要输入框：还没决定要干什么
                     if self.mode == ViewMode::Chat {
-                        main = main.child(bottom);
+                        // 套一层横向居中：`main` 是竖向 flex，直接放一个
+                        // 带 max_w 的子元素会被拉成整宽再被裁掉，
+                        // 和上面 `feed_row` 的居中方式对不齐
+                        main = main.child(div().w_full().flex().justify_center().child(bottom));
                     }
                 }
                 let mut body = div()
