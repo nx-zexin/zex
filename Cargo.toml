@@ -97,6 +97,16 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = [
 # ─── 存储 ───
 rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 
+# 本地日历计算。"每天 09:00""周一至周五"这类计划要算下一个触发点，
+# 涉及闰年、月末、跨年、时区（含夏令时）。std 只有时间戳，没有日历，
+# 也不认识本地时区，这件事必须交给一个库。
+# 只要 clock（拿本地时区）和 serde（计划存进数据库），不拉解析器。
+chrono = { version = "0.4", default-features = false, features = [
+    "clock",
+    "std",
+    "serde",
+] }
+
 # ─── 观测 ───
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }

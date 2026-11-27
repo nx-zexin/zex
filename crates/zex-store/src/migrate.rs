@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use zex_core::{Error, Result};
 
 /// 当前 schema 版本。新增迁移时 +1。
-pub const LATEST: i64 = 5;
+pub const LATEST: i64 = 6;
 
 /// 跑完所有未应用的迁移。
 pub fn run(conn: &Connection) -> Result<()> {
@@ -30,6 +30,7 @@ pub fn run(conn: &Connection) -> Result<()> {
             2 => v3_sub_agents(conn)?,
             3 => v4_session_mode(conn)?,
             4 => v5_subagent_parent(conn)?,
+            5 => v6_automations(conn)?,
             other => {
                 // 正常情况下不可达：version 已在上面校验过 <= LATEST
                 return Err(Error::Store(format!("迁移分支缺失: 版本 {other}")));
@@ -199,6 +200,47 @@ fn v4_session_mode(conn: &Connection) -> Result<()> {
 /// 子智能体。加这一列之后，团队只属于派出它的那个会话。
 /// 老数据留空串 —— 那些 agent 的归属已经无法追溯，宁可不显示，
 /// 也不要塞进当前会话假装是它的。
+/// v6：自动任务。
+///
+/// `next_run_at` 是这张表的核心：调度循环每轮只问一句"谁到点了"，
+/// 而不需要在内存里维护一张计划表。它同时承担重启恢复、错过判断、
+/// 崩溃不重复触发三件事，所以必须落库。
+fn v6_automations(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS automations (
+            id              TEXT PRIMARY KEY,
+            name            TEXT NOT NULL,
+            -- 用户当初说的那句人话（自然语言创建时保留）
+            raw_input       TEXT,
+            -- 节奏：{"kind":"daily","hour":9,"minute":0} 这类
+            schedule        TEXT NOT NULL,
+            prompt          TEXT NOT NULL,
+            -- NULL = 每次开新会话
+            session_id      TEXT,
+            model           TEXT,
+            profile         TEXT NOT NULL DEFAULT 'read_only',
+            -- scoped 档的具体范围（JSON）
+            scope           TEXT,
+            -- 创建时模型建议的权限（JSON）。只用于展示，不参与判定
+            suggested_scope TEXT,
+            on_missed       TEXT NOT NULL DEFAULT 'skip',
+            enabled         INTEGER NOT NULL DEFAULT 1,
+            last_run_at     INTEGER,
+            next_run_at     INTEGER NOT NULL,
+            last_status     TEXT,
+            created_at      INTEGER NOT NULL
+        );
+
+        -- 调度循环每 30 秒扫一次「启用的、到点的」，这两列是唯一的过滤条件
+        CREATE INDEX IF NOT EXISTS idx_automations_due
+            ON automations(enabled, next_run_at);
+        "#,
+    )
+    .map_err(|e| Error::Store(format!("v6 迁移失败: {e}")))?;
+    Ok(())
+}
+
 fn v5_subagent_parent(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         r#"
@@ -237,6 +279,7 @@ mod tests {
             names,
             vec![
                 "audit",
+                "automations",
                 "grants",
                 "messages",
                 "sessions",

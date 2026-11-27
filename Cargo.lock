@@ -10927,6 +10927,7 @@ dependencies = [
 name = "zex-store"
 version = "0.1.2"
 dependencies = [
+ "chrono",
  "rusqlite",
  "serde",
  "serde_json",

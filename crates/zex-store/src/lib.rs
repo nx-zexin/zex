@@ -19,6 +19,7 @@
 #![warn(missing_docs)]
 
 pub mod audit;
+pub mod automations;
 pub mod grants;
 pub mod migrate;
 pub mod msg;
