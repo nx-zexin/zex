@@ -359,6 +359,8 @@ enum ViewMode {
 /// 设置页的分区。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
+    /// 外观：明暗与主题。
+    Appearance,
     /// 模型与 provider。
     Model,
     /// 技能（预留）。
@@ -5539,7 +5541,8 @@ impl ChatView {
 
     /// 设置页：左侧分区导航，右侧内容。
     fn render_settings(&self, tab: SettingsTab, cx: &mut Context<Self>) -> AnyElement {
-        let items: [(SettingsTab, &str, &str); 5] = [
+        let items: [(SettingsTab, &str, &str); 6] = [
+            (SettingsTab::Appearance, "外观", "明暗与配色"),
             (SettingsTab::Model, "模型", "provider 与默认模型"),
             (SettingsTab::Skill, "技能", "可复用的能力包"),
             (SettingsTab::Mcp, "MCP", "外部工具服务"),
@@ -5609,6 +5612,7 @@ impl ChatView {
         }
 
         let content = match tab {
+            SettingsTab::Appearance => self.render_settings_appearance(cx),
             SettingsTab::Model => self.render_settings_model(cx),
             SettingsTab::Skill => self.render_settings_skill(cx),
             SettingsTab::Mcp => self.render_settings_mcp(cx),
@@ -5633,6 +5637,242 @@ impl ChatView {
             )
             .into_any_element()
     }
+    /// 外观页：明暗从哪来、用哪套主题。
+    fn render_settings_appearance(&self, cx: &mut Context<Self>) -> AnyElement {
+        use zex_app::config::ThemeModePref;
+
+        /// 点一下要做的改动。
+        ///
+        /// 用一个枚举而不是闭包：闭包要带上 `&mut Self`、`&mut Window`、
+        /// `&mut Context` 三个参数，类型一长串，clippy 会报 type_complexity，
+        /// 而它的内容其实只有"改哪个字段"这一件事。
+        enum Pick {
+            Mode(ThemeModePref),
+            Theme(Option<String>),
+        }
+
+        let prefs = zex_app::theme::prefs();
+        let mode = prefs.mode();
+        let current_name = prefs.name.clone();
+        let themes = zex_app::theme::available();
+        let problems = zex_app::theme::problems();
+
+        let label = |text: &str| {
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette().text))
+                .child(text.to_string())
+        };
+        let hint = |text: String| {
+            div()
+                .text_xs()
+                .text_color(rgb(palette().text_dim))
+                .child(text)
+        };
+
+        // 一个可点的选项。选中态用品牌色的浅底 + 描边：这是一组互斥单选，
+        // 不能只靠"字深一点"区分，得让人一眼看出当前是哪个
+        let option =
+            |id: String, text: String, selected: bool, pick: Pick, cx: &mut Context<Self>| {
+                let mut el = div()
+                    .id(ElementId::Name(id.into()))
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .text_sm()
+                    .cursor_pointer();
+                el = if selected {
+                    el.border_color(rgb(palette().brand))
+                        .bg(rgb(palette().brand_soft))
+                        .text_color(rgb(palette().brand))
+                } else {
+                    el.border_color(rgb(palette().border))
+                        .bg(rgb(palette().bg_main))
+                        .text_color(rgb(palette().text_muted))
+                        .hover(|s| s.bg(rgb(palette().bg_hover)))
+                };
+                el.child(text).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this: &mut Self, _: &MouseDownEvent, window, cx| {
+                        // 从当前配置出发改一个字段，别整个新建：主题和明暗是
+                        // 两条独立的偏好，改这个不该把那个重置了
+                        let mut next = this.config.theme.clone();
+                        match &pick {
+                            Pick::Mode(m) => {
+                                next.mode = Some(
+                                    match m {
+                                        ThemeModePref::System => "system",
+                                        ThemeModePref::Light => "light",
+                                        ThemeModePref::Dark => "dark",
+                                    }
+                                    .to_string(),
+                                )
+                            }
+                            Pick::Theme(n) => next.name = n.clone(),
+                        }
+                        this.apply_theme_prefs(next, window, cx);
+                    }),
+                )
+            };
+
+        // 明暗
+        let mut mode_row = div().flex().items_center().gap_2();
+        for (m, name) in [
+            (ThemeModePref::System, "跟随系统"),
+            (ThemeModePref::Light, "浅色"),
+            (ThemeModePref::Dark, "深色"),
+        ] {
+            mode_row = mode_row.child(option(
+                format!("theme-mode-{name}"),
+                name.to_string(),
+                mode == m,
+                Pick::Mode(m),
+                cx,
+            ));
+        }
+
+        // 主题。"内置"用 `None` 表示而不是某个名字：主题名是用户自己起的，
+        // 完全可能就叫"默认"，拿名字当哨兵会撞上
+        let mut theme_row = div().flex().items_center().gap_2().flex_wrap();
+        theme_row = theme_row.child(option(
+            "theme-builtin".into(),
+            "内置".into(),
+            current_name.is_none(),
+            Pick::Theme(None),
+            cx,
+        ));
+        for name in themes.iter() {
+            theme_row = theme_row.child(option(
+                format!("theme-{name}"),
+                name.clone(),
+                current_name.as_deref() == Some(name.as_str()),
+                Pick::Theme(Some(name.clone())),
+                cx,
+            ));
+        }
+
+        let dir = zex_app::theme::themes_dir();
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .max_w(px(780.0))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette().text))
+                    .child("外观"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("明暗"))
+                    .child(mode_row)
+                    .child(hint("「跟随系统」会随系统的深浅色自动切换。".to_string())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("主题"))
+                    .child(theme_row)
+                    .child(hint(if themes.is_empty() {
+                        "还没有自定义主题。放一个 JSON 到下面的目录就有了。".to_string()
+                    } else {
+                        format!("共 {} 套自定义主题", themes.len())
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("主题目录"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(MONO)
+                                    .text_color(rgb(palette().text_muted))
+                                    .child(dir.display().to_string()),
+                            )
+                            .child(
+                                Button::new("theme-reload")
+                                    .compact()
+                                    .label("重新加载")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        let problems = zex_app::theme::reload();
+                                        apply_appearance(window.appearance(), cx);
+                                        this.status = if problems.is_empty() {
+                                            "主题已重新加载".into()
+                                        } else {
+                                            problems.join("；")
+                                        };
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(hint(
+                        "只写想改的那几个字段，其余沿用内置，例如 \
+                         {\"name\": \"我的主题\", \"light\": { \"brand\": \"#ff6600\" }}。\
+                         改完存盘界面自己跟上，不用重启。"
+                            .to_string(),
+                    )),
+            );
+
+        // 解析时踩到的问题摆出来：用户改坏了自己的文件，得知道坏在哪
+        if !problems.is_empty() {
+            let mut boxed = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .rounded(px(8.0))
+                .bg(rgb(palette().danger_soft))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette().danger))
+                        .child("主题文件有问题"),
+                );
+            for p in problems {
+                boxed = boxed.child(div().text_xs().text_color(rgb(palette().danger)).child(p));
+            }
+            col = col.child(boxed);
+        }
+
+        col.into_any_element()
+    }
+
+    /// 写回外观偏好并立刻生效。
+    fn apply_theme_prefs(
+        &mut self,
+        next: zex_app::config::ThemePrefs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.theme = next.clone();
+        let problems = zex_app::theme::set_prefs(next);
+        apply_appearance(window.appearance(), cx);
+        self.status = match zex_app::save_file_config(&self.config) {
+            Ok(()) if problems.is_empty() => "外观已更新".into(),
+            Ok(()) => problems.join("；"),
+            Err(e) => format!("保存失败：{e}"),
+        };
+        cx.notify();
+    }
+
     /// 模型页：provider 增删改 + 每个 provider 下的模型增删。
     fn render_settings_model(&self, cx: &mut Context<Self>) -> AnyElement {
         let cfg_path = zex_app::config_dir().join("config.json");
