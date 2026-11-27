@@ -347,11 +347,25 @@ enum ToastKind {
     Error,
 }
 
+/// 新建自动任务时能选的节奏类型。
+///
+/// 第一期只开放这两种。"每周哪几天"在存储层已经支持（`Schedule::Weekly`），
+/// 但界面上要一个七选一的多选控件，等这一版跑顺了再加。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoKind {
+    /// 每 N 小时（整点对齐）。
+    Hours,
+    /// 每天某个时刻。
+    Daily,
+}
+
 /// 主区域显示什么。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     /// 工作台：离开期间发生了什么。
     Dashboard,
+    /// 自动任务：什么时候自动跑什么。
+    Automations,
     /// 对话。
     Chat,
 }
@@ -547,6 +561,20 @@ struct ChatView {
     ///
     /// 只到组这一层：组内的每一步仍然默认折叠，点开才看命令与输出。
     collapsed_tools: std::collections::HashSet<String>,
+    /// 自动任务列表的缓存（进视图时从库里读一次）。
+    ///
+    /// 不做实时订阅：调度循环改的是 `next_run_at` 和 `last_status`，
+    /// 用户在这个页面上停留的时间很短，进页面读一次就够。
+    automations: Vec<zex_store::automations::Automation>,
+    /// 正在编辑的草稿；`None` 表示不在编辑态。
+    automation_draft: Option<zex_store::automations::Automation>,
+    /// 新建表单：名称 / 提示词 / 每天的时刻 / 每几小时。
+    auto_name: Entity<InputState>,
+    auto_prompt: Entity<InputState>,
+    auto_time: Entity<InputState>,
+    auto_hours: Entity<InputState>,
+    /// 新建表单当前选的节奏类型。
+    auto_kind: AutoKind,
     /// 侧栏会话列表的滚动状态。
     ///
     /// 只为了一件事：判断"下面还有没有会话"。没有 handle 就拿不到滚动
@@ -675,6 +703,13 @@ impl ChatView {
             cx.new(|cx| InputState::new(window, cx).placeholder("最大输出 token，留空用 8192"));
 
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("会话标题"));
+        // 自动任务表单的框：常驻，打开表单时填值
+        let auto_name = cx.new(|cx| InputState::new(window, cx).placeholder("给它起个名字"));
+        let auto_prompt = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("要它做什么（这句话会原样发给模型）")
+        });
+        let auto_time = cx.new(|cx| InputState::new(window, cx).placeholder("09:00"));
+        let auto_hours = cx.new(|cx| InputState::new(window, cx).placeholder("2"));
         let model_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("provider/model，例如 deepseek/deepseek-flash")
         });
@@ -1002,6 +1037,13 @@ impl ChatView {
             expanded_tools: std::collections::HashSet::new(),
             collapsed_tools: std::collections::HashSet::new(),
             hovered_mark: None,
+            automations: Vec::new(),
+            automation_draft: None,
+            auto_name,
+            auto_prompt,
+            auto_time,
+            auto_hours,
+            auto_kind: AutoKind::Daily,
             session_scroll: gpui::ScrollHandle::new(),
             models_expanded: std::collections::HashSet::new(),
             extensions: zex_extension::scan_default(),
@@ -2925,6 +2967,53 @@ impl ChatView {
 
 // ─── 渲染辅助 ───
 
+/// 把表单里的文本解析成计划。返回 `None` 表示输入不合法。
+fn schedule_from_form(
+    kind: AutoKind,
+    time: &str,
+    hours: &str,
+) -> Option<zex_store::automations::Schedule> {
+    use zex_store::automations::Schedule;
+    match kind {
+        AutoKind::Daily => {
+            let (h, m) = time.trim().split_once(':')?;
+            let hour: u8 = h.trim().parse().ok()?;
+            let minute: u8 = m.trim().parse().ok()?;
+            if hour > 23 || minute > 59 {
+                return None;
+            }
+            Some(Schedule::Daily { hour, minute })
+        }
+        AutoKind::Hours => {
+            let n: u32 = hours.trim().parse().ok()?;
+            if !(1..=24).contains(&n) {
+                return None;
+            }
+            Some(Schedule::EveryHours { hours: n })
+        }
+    }
+}
+
+/// unix 秒 → 「03-10 09:00」。本地时区。
+fn fmt_ts(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".into())
+}
+
+/// 表单里的小标签。
+fn label_text(text: &str) -> AnyElement {
+    div()
+        .text_xs()
+        .text_color(rgb(palette().text_muted))
+        .child(text.to_string())
+        .into_any_element()
+}
+
 /// 侧栏的分区标题（"工作空间""最近会话"）。
 ///
 /// 11px / 600 / 灰，不参与 hover：它的作用是分段，不是可点的东西。
@@ -4059,6 +4148,458 @@ impl ChatView {
     }
 
     /// 工作台：离开期间发生了什么。
+    /// 自动任务页：列表 + 新建。
+    fn render_automations(&self, cx: &mut Context<Self>) -> AnyElement {
+        let enabled = self.automations.iter().filter(|a| a.enabled).count();
+        let next = self
+            .automations
+            .iter()
+            .filter(|a| a.enabled)
+            .map(|a| a.next_run_at)
+            .min();
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .max_w(px(CONTENT_MAX_W))
+            .mx_auto()
+            .p_8()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(21.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette().text))
+                                    .child("自动任务"),
+                            )
+                            .child(div().text_sm().text_color(rgb(palette().text_muted)).child(
+                                if self.automations.is_empty() {
+                                    "让它在你不在的时候自己干活。".to_string()
+                                } else {
+                                    let mut hint = format!("{enabled} 个启用");
+                                    if let Some(ts) = next {
+                                        hint.push_str(&format!(" · 下次运行 {}", fmt_ts(ts)));
+                                    }
+                                    hint
+                                },
+                            )),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("automation-new")
+                            .primary()
+                            .label("＋ 新建")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.begin_automation_draft(window, cx);
+                            })),
+                    ),
+            );
+
+        // 新建表单
+        if let Some(draft) = &self.automation_draft {
+            let kind = self.auto_kind;
+            let kind_btn = |k: AutoKind, label: &str, cx: &mut Context<Self>| {
+                let mut b = Button::new(ElementId::Name(format!("auto-kind-{label}").into()))
+                    .compact()
+                    .label(label);
+                b = if kind == k { b.primary() } else { b };
+                b.on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                    this.auto_kind = k;
+                    cx.notify();
+                }))
+            };
+
+            let mut form = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_5()
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(rgb(palette().border))
+                .bg(rgb(palette().bg_tool))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette().text))
+                        .child("新建自动任务"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(label_text("名字"))
+                        .child(Input::new(&self.auto_name)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(label_text("要它做什么"))
+                        .child(Input::new(&self.auto_prompt)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(label_text("什么时候"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(kind_btn(AutoKind::Daily, "每天", cx))
+                                .child(kind_btn(AutoKind::Hours, "每隔几小时", cx))
+                                .child(if kind == AutoKind::Daily {
+                                    div()
+                                        .w(px(110.0))
+                                        .child(Input::new(&self.auto_time))
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div().w(px(70.0)).child(Input::new(&self.auto_hours)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(rgb(palette().text_muted))
+                                                .child("小时（整点）"),
+                                        )
+                                        .into_any_element()
+                                }),
+                        )
+                        .child(div().text_xs().text_color(rgb(palette().text_dim)).child(
+                            match kind {
+                                AutoKind::Daily => "24 小时制，例如 09:00".to_string(),
+                                AutoKind::Hours => {
+                                    "按整点对齐：填 2 就是 0、2、4…22 点".to_string()
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_muted))
+                        .child("第一期只跑只读任务：能看、能查，不会改任何东西。"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1())
+                        .child(Button::new("automation-cancel").label("取消").on_click(
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.automation_draft = None;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            Button::new("automation-save")
+                                .primary()
+                                .label("保存")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.save_automation(window, cx);
+                                })),
+                        ),
+                );
+
+            // 计划预览：让用户在保存前就看到"下一次什么时候跑"
+            if let Some(s) = schedule_from_form(
+                kind,
+                self.auto_time.read(cx).value().as_ref(),
+                self.auto_hours.read(cx).value().as_ref(),
+            ) {
+                if let Some(next) = s.next_fire(chrono::Local::now()) {
+                    form = form.child(div().text_xs().text_color(rgb(palette().brand)).child(
+                        format!("{} · 下一次 {}", s.describe(), next.format("%m-%d %H:%M")),
+                    ));
+                }
+            }
+
+            let _ = draft;
+            col = col.child(form);
+        }
+
+        // 列表
+        if self.automations.is_empty() {
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_5()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(rgb(palette().border_soft))
+                    .bg(rgb(palette().bg_tool))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette().text_muted))
+                            .child("还没有自动任务。"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette().text_dim))
+                            .child("建一个之后，到点它自己会跑，你回来在「工作台」就能看到结果。"),
+                    ),
+            );
+        } else {
+            for a in self.automations.clone() {
+                col = col.child(self.render_automation_card(a, cx));
+            }
+        }
+
+        div()
+            .id("automations-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .child(col)
+            .into_any_element()
+    }
+
+    /// 一张自动任务卡片。
+    fn render_automation_card(
+        &self,
+        a: zex_store::automations::Automation,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = a.id.clone();
+        let id_for_toggle = id.clone();
+        let id_for_delete = id.clone();
+        let enabled = a.enabled;
+
+        let status = match a.last_status.as_deref() {
+            Some("ok") => ("上次成功", palette().ok),
+            Some("failed") => ("上次失败", palette().danger),
+            Some("skipped") => ("上次跳过（还在跑）", palette().text_dim),
+            Some("dispatched") => ("已派发", palette().brand),
+            _ => ("还没跑过", palette().text_dim),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(palette().border_soft))
+            .bg(rgb(palette().bg_tool))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(if enabled {
+                                        palette().text
+                                    } else {
+                                        palette().text_muted
+                                    }))
+                                    .child(a.name.clone()),
+                            )
+                            .child(div().text_xs().text_color(rgb(palette().text_muted)).child(
+                                format!(
+                                    "{} · 下次 {}",
+                                    a.schedule.describe(),
+                                    fmt_ts(a.next_run_at)
+                                ),
+                            )),
+                    )
+                    .child(div().text_xs().text_color(rgb(status.1)).child(status.0))
+                    .child(
+                        Button::new(ElementId::Name(format!("auto-toggle-{id}").into()))
+                            .compact()
+                            .label(if enabled { "停用" } else { "启用" })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                let next = !this
+                                    .automations
+                                    .iter()
+                                    .find(|a| a.id == id_for_toggle)
+                                    .map(|a| a.enabled)
+                                    .unwrap_or(false);
+                                let _ = this.store.set_automation_enabled(&id_for_toggle, next);
+                                this.reload_automations(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("auto-del-{id}").into()))
+                            .ghost()
+                            .compact()
+                            .label("删除")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                let _ = this.store.delete_automation(&id_for_delete);
+                                this.reload_automations(cx);
+                                this.status = "已删除自动任务".into();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette().text_dim))
+                    .truncate()
+                    .child(a.prompt.clone()),
+            )
+            .into_any_element()
+    }
+
+    /// 从库里重读自动任务列表。
+    fn reload_automations(&mut self, cx: &mut Context<Self>) {
+        match self.store.list_automations() {
+            Ok(list) => self.automations = list,
+            Err(e) => self.status = format!("读取自动任务失败：{e}"),
+        }
+        cx.notify();
+    }
+
+    /// 打开新建表单，清空上一次的输入。
+    fn begin_automation_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use zex_store::automations::{Automation, OnMissed, Profile, Schedule};
+        for input in [&self.auto_name, &self.auto_prompt, &self.auto_time] {
+            input.update(cx, |st, cx| st.set_value("", window, cx));
+        }
+        self.auto_hours
+            .update(cx, |st, cx| st.set_value("2", window, cx));
+        self.auto_time
+            .update(cx, |st, cx| st.set_value("09:00", window, cx));
+        // 草稿只用来标记"表单开着"，真正的字段在输入框里
+        self.automation_draft = Some(Automation {
+            id: String::new(),
+            name: String::new(),
+            raw_input: None,
+            schedule: Schedule::Daily { hour: 9, minute: 0 },
+            prompt: String::new(),
+            session_id: None,
+            model: None,
+            profile: Profile::ReadOnly,
+            scope: None,
+            suggested_scope: None,
+            on_missed: OnMissed::Skip,
+            enabled: true,
+            last_run_at: None,
+            next_run_at: 0,
+            last_status: None,
+            created_at: 0,
+        });
+        cx.notify();
+    }
+
+    /// 保存新建的自动任务。
+    fn save_automation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use zex_store::automations::{Automation, OnMissed, Profile};
+
+        let name = self.auto_name.read(cx).value().trim().to_string();
+        let prompt = self.auto_prompt.read(cx).value().trim().to_string();
+        if name.is_empty() || prompt.is_empty() {
+            self.status = "名字和任务内容都要填".into();
+            cx.notify();
+            return;
+        }
+        let Some(schedule) = schedule_from_form(
+            self.auto_kind,
+            self.auto_time.read(cx).value().as_ref(),
+            self.auto_hours.read(cx).value().as_ref(),
+        ) else {
+            self.status = match self.auto_kind {
+                AutoKind::Daily => "时刻写得不对，要 HH:MM（例如 09:00）".to_string(),
+                AutoKind::Hours => "间隔要填 1 到 24 之间的整数".to_string(),
+            };
+            cx.notify();
+            return;
+        };
+        let Some(next_at) = schedule.next_fire(chrono::Local::now()) else {
+            self.status = "这个计划算不出下一次运行时间，换一个".into();
+            cx.notify();
+            return;
+        };
+
+        // 每个自动任务配一个专属会话：历史连续，用户能翻回去看它每次干了什么。
+        // 不复用当前会话 —— 那会把用户正在聊的东西和自动执行的流水混在一起
+        let session = match self.store.create_session(&name, &self.model, &self.cwd) {
+            Ok(s) => s,
+            Err(e) => {
+                self.status = format!("建会话失败：{e}");
+                cx.notify();
+                return;
+            }
+        };
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let a = Automation {
+            id: format!("auto-{}", now),
+            name,
+            raw_input: None,
+            schedule,
+            prompt,
+            session_id: Some(session.id.as_str().to_string()),
+            model: None,
+            // 第一期固定只读。权限档位在第二期接上，那时这里换成用户
+            // 在确认页勾选出来的结果
+            profile: Profile::ReadOnly,
+            scope: None,
+            suggested_scope: None,
+            on_missed: OnMissed::Skip,
+            enabled: true,
+            last_run_at: None,
+            next_run_at: next_at.timestamp(),
+            last_status: None,
+            created_at: now,
+        };
+
+        match self.store.create_automation(&a) {
+            Ok(()) => {
+                self.status = "自动任务已创建".into();
+                self.automation_draft = None;
+                // 让用户直接看到列表
+                let _ = window;
+                self.reload_automations(cx);
+            }
+            Err(e) => {
+                self.status = format!("保存失败：{e}");
+                cx.notify();
+            }
+        }
+    }
+
     fn render_dashboard(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use zex_store::tasks::TaskStatus;
 
@@ -8228,6 +8769,43 @@ impl ChatView {
                 ),
             )
             .child(section_label("工作空间"))
+            // 自动任务：和"工作台"并列的第二块主区域。侧栏只放入口，
+            // 不列任务 —— 任务会长，而一行里也表达不了"下次什么时候跑"
+            .child(
+                div().px_3().pb_1().child(
+                    div()
+                        .w_full()
+                        .h(px(34.0))
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .text_sm()
+                        .text_color(rgb(if self.mode == ViewMode::Automations {
+                            palette().brand
+                        } else {
+                            palette().text_muted
+                        }))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(palette().bg_hover)))
+                        .child(
+                            Icon::new(IconName::Clock3)
+                                .text_size(px(14.0))
+                                .text_color(rgb(palette().text_dim)),
+                        )
+                        .child("自动任务")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _window, cx| {
+                                this.mode = ViewMode::Automations;
+                                this.settings = None;
+                                this.automation_draft = None;
+                                this.reload_automations(cx);
+                            }),
+                        ),
+                ),
+            )
             // 工作台入口：顶栏去掉之后，首页没有别的路可走了
             .child(
                 div().px_3().pb_1().child(
@@ -8240,7 +8818,11 @@ impl ChatView {
                         .gap_2()
                         .px_3()
                         .text_sm()
-                        .text_color(rgb(palette().text_muted))
+                        .text_color(rgb(if self.mode == ViewMode::Dashboard {
+                            palette().brand
+                        } else {
+                            palette().text_muted
+                        }))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(palette().bg_hover)))
                         .child(
@@ -9553,6 +10135,7 @@ impl Render for ChatView {
                 } else {
                     main = main.child(match self.mode {
                         ViewMode::Dashboard => self.render_dashboard(window, cx),
+                        ViewMode::Automations => self.render_automations(cx),
                         ViewMode::Chat => {
                             // 团队入口已经收进编辑器，底部不再挂卡片：
                             // 它挡在消息流和输入框之间，长对话时很碍事
