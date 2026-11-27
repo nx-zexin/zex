@@ -23,6 +23,7 @@
 
 pub mod glob;
 pub mod rules;
+pub mod scope;
 pub mod secret;
 
 use serde_json::Value;
