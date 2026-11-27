@@ -8552,9 +8552,21 @@ impl ChatView {
         // 停止是独立的入口，整个任务生命周期内都在 —— 用 `running` 而不是
         // `streaming`：后者在工具调用期间是空的（见字段注释），按钮会闪
         let stop_btn = self.running.then(|| {
+            // 用图标而不是 "■" / "…" 字符：方块字符在各家字体里大小、
+            // 基线都不一样，同一行里和旁边的图标按钮对不齐
+            let icon = if self.cancelling {
+                IconName::LoaderCircle
+            } else {
+                IconName::Square
+            };
             Button::new("stop")
                 .danger()
-                .label(if self.cancelling { "…" } else { "■" })
+                .icon(Icon::new(icon))
+                .tooltip(if self.cancelling {
+                    "正在停止…"
+                } else {
+                    "停止任务"
+                })
                 .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.cancel(cx)))
                 .into_any_element()
         });
