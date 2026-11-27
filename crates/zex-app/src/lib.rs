@@ -18,6 +18,8 @@ pub mod ext_tools;
 pub mod ext_typings;
 pub mod log_file;
 pub mod models_dev;
+/// 自然语言 → 自动任务计划。
+pub mod planner;
 /// 自动任务的调度循环。
 pub mod scheduler;
 /// 界面配色。所有颜色从 `Palette` 取，渲染代码不写字面量。

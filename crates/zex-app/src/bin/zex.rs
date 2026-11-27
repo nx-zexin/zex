@@ -575,6 +575,14 @@ struct ChatView {
     auto_hours: Entity<InputState>,
     /// 新建表单当前选的节奏类型。
     auto_kind: AutoKind,
+    /// 自然语言输入框（「每天早上九点整理下载文件夹」）。
+    auto_nl: Entity<InputState>,
+    /// 正在解析中（网络往返期间按钮变灰）。
+    auto_parsing: bool,
+    /// 模型建议的权限。**只是展示用的建议**，生效的是 `auto_scope`。
+    auto_suggested: zex_core::scope::AutoScope,
+    /// 用户勾选出来的权限（默认全空 = 只读）。
+    auto_scope: zex_core::scope::AutoScope,
     /// 侧栏会话列表的滚动状态。
     ///
     /// 只为了一件事：判断"下面还有没有会话"。没有 handle 就拿不到滚动
@@ -710,6 +718,10 @@ impl ChatView {
         });
         let auto_time = cx.new(|cx| InputState::new(window, cx).placeholder("09:00"));
         let auto_hours = cx.new(|cx| InputState::new(window, cx).placeholder("2"));
+        let auto_nl = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("说一下你想让它什么时候做什么，比如：每天早上九点整理下载文件夹")
+        });
         let model_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("provider/model，例如 deepseek/deepseek-flash")
         });
@@ -1044,6 +1056,10 @@ impl ChatView {
             auto_time,
             auto_hours,
             auto_kind: AutoKind::Daily,
+            auto_nl,
+            auto_parsing: false,
+            auto_suggested: zex_core::scope::AutoScope::default(),
+            auto_scope: zex_core::scope::AutoScope::default(),
             session_scroll: gpui::ScrollHandle::new(),
             models_expanded: std::collections::HashSet::new(),
             extensions: zex_extension::scan_default(),
@@ -4238,6 +4254,43 @@ impl ChatView {
                         .text_color(rgb(palette().text))
                         .child("新建自动任务"),
                 )
+                // 自然语言：说一句，下面自动填好。填完仍然可以手动改 ——
+                // 模型的理解不一定对，用户要能纠正而不是重来
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(label_text("用一句话说清楚"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&self.auto_nl)))
+                                .child({
+                                    let mut b =
+                                        Button::new("auto-parse").label(if self.auto_parsing {
+                                            "解析中…"
+                                        } else {
+                                            "解析"
+                                        });
+                                    if !self.auto_parsing {
+                                        b = b.primary();
+                                    }
+                                    b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.parse_automation_nl(window, cx);
+                                    }))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette().text_dim))
+                                .child("解析会调用一次模型；解析完下面每一项都还能改。"),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(rgb(palette().border_soft)))
                 .child(
                     div()
                         .flex()
@@ -4298,12 +4351,7 @@ impl ChatView {
                             },
                         )),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(palette().text_muted))
-                        .child("第一期只跑只读任务：能看、能查，不会改任何东西。"),
-                )
+                .child(self.render_scope_picker(cx))
                 .child(
                     div()
                         .flex()
@@ -4481,6 +4529,243 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// 权限勾选区。
+    ///
+    /// **默认一项都不勾**，并且明说"不勾 = 只能看"。用户在没想清楚时
+    /// 会保持默认，这个默认必须是安全的那一侧。
+    ///
+    /// 勾选项只来自模型的建议 —— 让用户在这里手写路径需要另一个输入框，
+    /// 而"照着建议打勾"已经能覆盖绝大多数场景。
+    fn render_scope_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let suggested = self.auto_suggested.clone();
+        let picked = self.auto_scope.clone();
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(label_text("允许它做什么"));
+
+        if suggested.is_empty() {
+            return col
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_muted))
+                        .child("这个任务不需要任何写权限：能看、能查，不会改东西。"),
+                )
+                .into_any_element();
+        }
+
+        // 勾一下要改哪一项。
+        //
+        // 用枚举而不是闭包：闭包要带 `&mut Self` 和 `&mut Context`，
+        // 类型长到触发 clippy 的 type_complexity，而它的内容其实只有
+        // "改哪一项"这一件事
+        enum Pick {
+            Write(String),
+            Shell(String),
+            Network,
+        }
+
+        // 一个可点的勾选项
+        let checkbox =
+            |id: String, text: String, hint: Option<String>, checked: bool, pick: Pick| {
+                let mut row = div()
+                    .id(ElementId::Name(id.into()))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .size(px(16.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(rgb(if checked {
+                                palette().brand
+                            } else {
+                                palette().border
+                            }))
+                            .bg(rgb(if checked {
+                                palette().brand
+                            } else {
+                                palette().bg_main
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if checked {
+                                Icon::new(IconName::Check)
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette().on_brand))
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }),
+                    )
+                    .child(div().text_sm().text_color(rgb(palette().text)).child(text));
+                if let Some(h) = hint {
+                    row = row.child(div().text_xs().text_color(rgb(palette().text_dim)).child(h));
+                }
+                row.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
+                        match &pick {
+                            Pick::Write(p) => {
+                                if let Some(pos) = this.auto_scope.write.iter().position(|x| x == p)
+                                {
+                                    this.auto_scope.write.remove(pos);
+                                } else {
+                                    this.auto_scope.write.push(p.clone());
+                                }
+                            }
+                            Pick::Shell(p) => {
+                                if let Some(pos) = this.auto_scope.shell.iter().position(|x| x == p)
+                                {
+                                    this.auto_scope.shell.remove(pos);
+                                } else {
+                                    this.auto_scope.shell.push(p.clone());
+                                }
+                            }
+                            Pick::Network => {
+                                this.auto_scope.network = !this.auto_scope.network;
+                            }
+                        }
+                        cx.notify();
+                    }),
+                )
+            };
+
+        for (i, path) in suggested.write.iter().enumerate() {
+            let p = path.clone();
+            let is_on = picked.write.contains(path);
+            col = col.child(checkbox(
+                format!("scope-write-{i}"),
+                format!("写 {path}"),
+                Some("模型建议".into()),
+                is_on,
+                Pick::Write(p),
+            ));
+        }
+        for (i, prog) in suggested.shell.iter().enumerate() {
+            let p = prog.clone();
+            let is_on = picked.shell.contains(prog);
+            col = col.child(checkbox(
+                format!("scope-shell-{i}"),
+                format!("运行 {prog}"),
+                Some("模型建议".into()),
+                is_on,
+                Pick::Shell(p),
+            ));
+        }
+        if suggested.network {
+            let is_on = picked.network;
+            col = col.child(checkbox(
+                "scope-network".into(),
+                "访问网络".into(),
+                Some("模型建议".into()),
+                is_on,
+                Pick::Network,
+            ));
+        }
+
+        col.child(
+            div()
+                .text_xs()
+                .text_color(if self.auto_scope.is_empty() {
+                    rgb(palette().text_muted)
+                } else {
+                    rgb(palette().brand)
+                })
+                .child(if self.auto_scope.is_empty() {
+                    "一项都没勾 = 只能看，不能改。".to_string()
+                } else {
+                    "只在这个范围内放行，超出的照旧拒绝。".to_string()
+                }),
+        )
+        .into_any_element()
+    }
+
+    /// 把自然语言丢给模型解析，然后填进表单。
+    ///
+    /// 解析结果不直接生效：填进表单、权限默认全不勾，用户逐项确认。
+    fn parse_automation_nl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.auto_nl.read(cx).value().trim().to_string();
+        if input.is_empty() {
+            self.status = "先说一下你想让它做什么".into();
+            cx.notify();
+            return;
+        }
+        self.auto_parsing = true;
+        cx.notify();
+
+        let cfg = match zex_app::load() {
+            Ok(c) => c,
+            Err(e) => {
+                self.auto_parsing = false;
+                self.status = format!("读配置失败：{e}");
+                cx.notify();
+                return;
+            }
+        };
+        let model = self
+            .selected_model
+            .clone()
+            .and_then(|m| m.split_once('/').map(|(_, rest)| rest.to_string()))
+            .unwrap_or_else(|| self.model.clone());
+        let cwd = self.cwd.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match zex_llm::build_http_client() {
+                Ok(http) => zex_app::planner::ask(&http, &cfg.provider, &model, &input, &cwd).await,
+                Err(e) => Err(format!("建 HTTP 客户端失败：{e}")),
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.auto_parsing = false;
+                match result {
+                    Ok(plan) => {
+                        this.auto_name
+                            .update(cx, |st, cx| st.set_value(plan.name.clone(), window, cx));
+                        this.auto_prompt
+                            .update(cx, |st, cx| st.set_value(plan.prompt.clone(), window, cx));
+                        match &plan.schedule {
+                            zex_store::automations::Schedule::Daily { hour, minute } => {
+                                this.auto_kind = AutoKind::Daily;
+                                this.auto_time.update(cx, |st, cx| {
+                                    st.set_value(format!("{hour:02}:{minute:02}"), window, cx)
+                                });
+                            }
+                            zex_store::automations::Schedule::EveryHours { hours } => {
+                                this.auto_kind = AutoKind::Hours;
+                                this.auto_hours.update(cx, |st, cx| {
+                                    st.set_value(hours.to_string(), window, cx)
+                                });
+                            }
+                            // 每周哪几天界面上还没做，退化成每天同一时刻
+                            zex_store::automations::Schedule::Weekly { hour, minute, .. } => {
+                                this.auto_kind = AutoKind::Daily;
+                                this.auto_time.update(cx, |st, cx| {
+                                    st.set_value(format!("{hour:02}:{minute:02}"), window, cx)
+                                });
+                            }
+                        }
+                        this.auto_suggested = plan.suggested_scope.clone();
+                        // 建议归建议：勾选状态一律从零开始
+                        this.auto_scope = zex_core::scope::AutoScope::default();
+                        this.status = "解析完成。下面几项确认一下再保存。".into();
+                    }
+                    Err(e) => {
+                        this.status = format!("解析失败：{e}");
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 从库里重读自动任务列表。
     fn reload_automations(&mut self, cx: &mut Context<Self>) {
         match self.store.list_automations() {
@@ -4501,6 +4786,11 @@ impl ChatView {
         self.auto_time
             .update(cx, |st, cx| st.set_value("09:00", window, cx));
         // 草稿只用来标记"表单开着"，真正的字段在输入框里
+        self.auto_suggested = zex_core::scope::AutoScope::default();
+        self.auto_scope = zex_core::scope::AutoScope::default();
+        self.auto_parsing = false;
+        self.auto_nl
+            .update(cx, |st, cx| st.set_value("", window, cx));
         self.automation_draft = Some(Automation {
             id: String::new(),
             name: String::new(),
@@ -4574,11 +4864,22 @@ impl ChatView {
             prompt,
             session_id: Some(session.id.as_str().to_string()),
             model: None,
-            // 第一期固定只读。权限档位在第二期接上，那时这里换成用户
-            // 在确认页勾选出来的结果
-            profile: Profile::ReadOnly,
-            scope: None,
-            suggested_scope: None,
+            // 用户一项都没勾就是只读 —— 这个判断只有一处，别在派发时再猜
+            profile: if self.auto_scope.is_empty() {
+                Profile::ReadOnly
+            } else {
+                Profile::Scoped
+            },
+            scope: if self.auto_scope.is_empty() {
+                None
+            } else {
+                Some(self.auto_scope.to_json())
+            },
+            suggested_scope: if self.auto_suggested.is_empty() {
+                None
+            } else {
+                Some(self.auto_suggested.to_json())
+            },
             on_missed: OnMissed::Skip,
             enabled: true,
             last_run_at: None,
@@ -4591,6 +4892,8 @@ impl ChatView {
             Ok(()) => {
                 self.status = "自动任务已创建".into();
                 self.automation_draft = None;
+                self.auto_suggested = zex_core::scope::AutoScope::default();
+                self.auto_scope = zex_core::scope::AutoScope::default();
                 // 让用户直接看到列表
                 let _ = window;
                 self.reload_automations(cx);
