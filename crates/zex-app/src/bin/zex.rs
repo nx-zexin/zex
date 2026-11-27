@@ -2123,6 +2123,8 @@ impl ChatView {
                     model: selected_model,
                     mode: Some(run_mode),
                     thinking: Some(thinking),
+                    // 用户自己发的话没有预设权限范围：该问就问
+                    scope: None,
                 })
                 .await;
         })
@@ -11248,6 +11250,7 @@ fn main() {
                                 model: None,
                                 mode,
                                 thinking: None,
+                                scope: None,
                             });
                         }
                     }

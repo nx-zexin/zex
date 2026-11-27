@@ -80,6 +80,15 @@ pub struct AgentConfig {
     pub budget: ContextBudget,
     /// 运行模式。
     pub mode: Mode,
+    /// 自动任务声明的权限范围。
+    ///
+    /// 只有自动任务派发的这一轮才有值。命中范围的操作直接放行、不弹审批
+    /// （没人会点），范围外的照常走审批 —— 而自动任务场景下审批超时即拒绝，
+    /// 等于"声明之外什么都不能做"。
+    ///
+    /// 放在 `AgentConfig` 而不是 `Agent` 的字段里：每个任务克隆一份 cfg，
+    /// 所以它天然是"这一轮"的，不会漏到下一个任务上。
+    pub scope: Option<zex_core::scope::AutoScope>,
     /// 审批等待时长。
     pub approval_timeout: Duration,
     /// 采样温度。None = 用服务端默认（通常是 1.0）。
@@ -114,6 +123,7 @@ impl AgentConfig {
             max_tokens: DEFAULT_MAX_TOKENS,
             cwd,
             mode: Mode::Confirm,
+            scope: None,
             approval_timeout: approval::DEFAULT_TIMEOUT,
             temperature: None,
             thinking: zex_llm::ThinkingEffort::Off,
@@ -1181,70 +1191,94 @@ impl Agent {
         spec.risk = risk;
         let verdict = self.judge_for(&spec, &call.arguments);
 
-        let approved_by = match verdict {
-            Verdict::Deny { reason } => {
-                self.audit(risk, &call.name, &call.arguments, "denied", &reason);
-                return (format!("操作被拒绝：{reason}"), true);
-            }
-            Verdict::Allow { by, snapshot } => {
-                if snapshot {
-                    // M1 只记录意图；真正的文件级快照在 M2（见 docs/SECURITY.md §9）
-                    tracing::debug!(tool = %call.name, "该调用声明需要快照");
+        // 自动任务声明过的范围：命中就不问人。
+        //
+        // 只看 `Ask` —— `Deny` 必须仍然是 `Deny`（那是策略层的硬拦截，
+        // 比如计划模式不许写），`Allow` 本来就不需要谁批准。
+        //
+        // 这一层和策略层分工不同：策略层管"这件事危不危险"，这里管
+        // "这一轮有没有人事先授权过"。混在一起的话，权限声明就能绕过
+        // 硬拒绝，那是另一条不能动的线。
+        let scope_approved = matches!(&verdict, Verdict::Ask { .. })
+            && self.cfg.scope.as_ref().is_some_and(|scope| {
+                zex_policy::scope::allows(scope, &call.name, &call.arguments, &self.cfg.cwd)
+            });
+
+        let approved_by = if scope_approved {
+            self.audit(
+                risk,
+                &call.name,
+                &call.arguments,
+                "allowed",
+                "自动任务声明的范围内",
+            );
+            ApprovedBy::Auto
+        } else {
+            match verdict {
+                Verdict::Deny { reason } => {
+                    self.audit(risk, &call.name, &call.arguments, "denied", &reason);
+                    return (format!("操作被拒绝：{reason}"), true);
                 }
-                by
-            }
-            Verdict::Ask {
-                reason,
-                grantable,
-                double_confirm,
-            } => {
-                let id = ApprovalId::generate();
-                let rx = self.approvals.register(id.clone()).await;
-                self.emit(
-                    CoreEvent::ApprovalRequired {
-                        session: self.session.clone(),
-                        req: zex_core::event::ApprovalRequest {
-                            id: id.clone(),
-                            turn: turn.clone(),
-                            tool: call.name.clone(),
-                            risk,
-                            arguments: call.arguments.clone(),
-                            summary: reason,
-                            grantable,
-                            // 污点追踪在 M2（SECURITY.md §5.2）
-                            tainted: false,
-                        },
-                    },
-                    events,
-                );
-
-                let decision = self
-                    .approvals
-                    .wait(&id, rx, self.cfg.approval_timeout)
-                    .await;
-
-                match decision {
-                    ApprovalDecision::Reject { reason: why } => {
-                        self.audit(risk, &call.name, &call.arguments, "rejected", &why);
-                        return (format!("用户拒绝了该操作：{why}"), true);
+                Verdict::Allow { by, snapshot } => {
+                    if snapshot {
+                        // M1 只记录意图；真正的文件级快照在 M2（见 docs/SECURITY.md §9）
+                        tracing::debug!(tool = %call.name, "该调用声明需要快照");
                     }
-                    ApprovalDecision::Approve { remember } => {
-                        // 需要二次确认的高危操作，不接受"记住"
-                        if let Some(scope) = remember {
-                            if double_confirm {
-                                tracing::warn!(tool = %call.name, "高危操作不接受授权记忆，已忽略");
-                            } else if let Err(e) =
-                                self.persist_grant(&call.name, &scope, &call.arguments)
-                            {
-                                self.emit(
-                                    CoreEvent::Warning {
-                                        message: format!("授权记忆保存失败: {e}"),
-                                    },
-                                    events,
-                                );
-                            }
+                    by
+                }
+                Verdict::Ask {
+                    reason,
+                    grantable,
+                    double_confirm,
+                } => {
+                    let id = ApprovalId::generate();
+                    let rx = self.approvals.register(id.clone()).await;
+                    self.emit(
+                        CoreEvent::ApprovalRequired {
+                            session: self.session.clone(),
+                            req: zex_core::event::ApprovalRequest {
+                                id: id.clone(),
+                                turn: turn.clone(),
+                                tool: call.name.clone(),
+                                risk,
+                                arguments: call.arguments.clone(),
+                                summary: reason,
+                                grantable,
+                                // 污点追踪在 M2（SECURITY.md §5.2）
+                                tainted: false,
+                            },
+                        },
+                        events,
+                    );
+
+                    let decision = self
+                        .approvals
+                        .wait(&id, rx, self.cfg.approval_timeout)
+                        .await;
+
+                    match decision {
+                        ApprovalDecision::Reject { reason: why } => {
+                            self.audit(risk, &call.name, &call.arguments, "rejected", &why);
+                            return (format!("用户拒绝了该操作：{why}"), true);
                         }
-                        ApprovedBy::User
+                        ApprovalDecision::Approve { remember } => {
+                            // 需要二次确认的高危操作，不接受"记住"
+                            if let Some(scope) = remember {
+                                if double_confirm {
+                                    tracing::warn!(tool = %call.name, "高危操作不接受授权记忆，已忽略");
+                                } else if let Err(e) =
+                                    self.persist_grant(&call.name, &scope, &call.arguments)
+                                {
+                                    self.emit(
+                                        CoreEvent::Warning {
+                                            message: format!("授权记忆保存失败: {e}"),
+                                        },
+                                        events,
+                                    );
+                                }
+                            }
+                            ApprovedBy::User
+                        }
                     }
                 }
             }

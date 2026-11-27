@@ -20,7 +20,10 @@ use std::time::Duration;
 use chrono::Local;
 use tokio::sync::mpsc;
 use zex_core::{RunMode, SessionId, UiCommand};
-use zex_store::{Store, automations::Automation};
+use zex_store::{
+    Store,
+    automations::{Automation, Profile},
+};
 
 /// 轮询间隔。计划粒度是分钟，30 秒足够。
 const TICK: Duration = Duration::from_secs(30);
@@ -105,16 +108,37 @@ pub(crate) async fn tick_once(store: &Store, cmd_tx: &mpsc::Sender<UiCommand>) -
         // 先推进，再派发 —— 见文件头的说明
         advance(store, &a, now, "dispatched");
 
+        // 权限档位决定"这一轮怎么跑"：
+        //
+        // - 只读 → Plan 模式，策略层直接拒绝一切写操作（不靠审批兜底）
+        // - 有范围 → Confirm 模式 + 带上范围。范围内的操作不弹审批，
+        //   范围外的照常弹 —— 而自动任务场景下没人点，超时即拒绝，
+        //   等于"声明之外什么都不能做"
+        // - 全放行 → FullAccess。只应出现在用户显式承担风险之后
+        let (mode, scope) = match a.profile {
+            Profile::ReadOnly => (RunMode::Plan, None),
+            Profile::Full => (RunMode::FullAccess, None),
+            Profile::Scoped => {
+                let parsed =
+                    zex_core::scope::AutoScope::from_json(a.scope.as_deref().unwrap_or("{}"));
+                if parsed.is_empty() {
+                    // 声明了 scoped 却没写任何范围：退化成只读，
+                    // 而不是"什么都不拦"
+                    (RunMode::Plan, None)
+                } else {
+                    (RunMode::Confirm, Some(parsed))
+                }
+            }
+        };
+
         let cmd = UiCommand::UserPrompt {
             session: SessionId::from(session),
             model: a.model.clone(),
-            // 第一期只支持只读档：任何会改变状态的操作直接拒绝。
-            // 权限档位（scoped / full）在第二期接上，那时这里会带上
-            // 任务自己声明的范围
-            mode: Some(RunMode::Plan),
+            mode: Some(mode),
             thinking: None,
             text: a.prompt.clone(),
             attachments: Vec::new(),
+            scope,
         };
         if cmd_tx.send(cmd).await.is_err() {
             tracing::warn!("内核通道已关闭，自动任务派发失败");

@@ -466,6 +466,11 @@ pub enum UiCommand {
         text: String,
         /// 附件（图片等）。
         attachments: Vec<crate::message::ImageRef>,
+        /// 自动任务声明的权限范围。`None` = 普通对话（一切照常审批）。
+        ///
+        /// 只对"这一轮"有效：它随请求走，不改进程状态，所以并行会话
+        /// 之间不会互相污染。
+        scope: Option<crate::scope::AutoScope>,
     },
     /// 在一轮执行**中途**插一句话。
     ///
