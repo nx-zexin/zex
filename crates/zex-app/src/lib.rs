@@ -18,6 +18,8 @@ pub mod ext_tools;
 pub mod ext_typings;
 pub mod log_file;
 pub mod models_dev;
+/// 界面配色。所有颜色从 `Palette` 取，渲染代码不写字面量。
+pub mod theme;
 /// 自绘标题栏的窗口动作（拖动 / 最大化还原）。Windows 上绕过 gpui 的两个缺陷。
 pub mod window_ops;
 

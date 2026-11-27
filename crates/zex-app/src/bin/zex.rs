@@ -35,6 +35,7 @@ use gpui_kit::*;
 
 use tokio::sync::mpsc;
 use zex_agent::ApprovalBroker;
+use zex_app::theme::palette;
 use zex_core::{ApprovalId, ApprovalRequest, CoreEvent, RememberScope, UiCommand, Usage};
 
 /// 界面快捷键动作。
@@ -47,36 +48,10 @@ mod keys {
 }
 use keys::{HistorySearch, InterruptTask};
 
-// ─── 设计 Token（浅色主题）───
+// ─── 配色 ───
 //
-// 全部颜色从这里出，渲染处只写语义名（`rgb(TEXT)`），不写字面量 ——
-// 换一套配色只需要改这个区块，不必在两千行渲染代码里逐个搜十六进制。
-//
-// 一套中性灰（#F8F9FA / #F5F6F7 / #E8EAED）+ 一个品牌蓝，是这个调子的
-// 全部内容。强调色只有一处来源，其余靠深浅分层。
-const BG_SIDEBAR: u32 = 0xF8F9FA;
-const BG_MAIN: u32 = 0xFFFFFF;
-const BG_HOVER: u32 = 0xF1F3F4;
-const BG_TOOL: u32 = 0xF5F6F7;
-const BG_RESULT: u32 = 0xFAFBFC;
-const BG_INPUT: u32 = 0xFFFFFF;
-const BORDER: u32 = 0xE8EAED;
-const BORDER_SOFT: u32 = 0xF1F3F4;
-const TEXT: u32 = 0x202124;
-const TEXT_MUTED: u32 = 0x737B86;
-const TEXT_DIM: u32 = 0x9AA0A6;
-/// 品牌主色。
-///
-/// 从橙换成蓝：橙色在浅灰底上是暖色高亮，读久了显躁；而且它和"警告"
-/// （#D97706）太接近，一个表示"这是主操作"、一个表示"这里要小心"，
-/// 撞在一起就分不清了。
-const BRAND: u32 = 0x2563EB;
-const BRAND_SOFT: u32 = 0xEFF6FF;
-const BRAND_BORDER: u32 = 0xBFDBFE;
-const OK: u32 = 0x16A34A;
-const OK_SOFT: u32 = 0xDCFCE7;
-const DANGER: u32 = 0xDC2626;
-const DANGER_SOFT: u32 = 0xFEE2E2;
+// 颜色不在这里定义：从 `zex_app::theme::palette()` 取语义名
+// （`rgb(palette().text)`）。换一套配色 = 换一个 `Palette`，渲染代码不动。
 const MONO: &str = "JetBrains Mono";
 
 /// 消息正文字号与行高。
@@ -1158,14 +1133,19 @@ impl ChatView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().text_lg().text_color(rgb(TEXT_DIM)).child("思考中"))
+                        .child(
+                            div()
+                                .text_lg()
+                                .text_color(rgb(palette().text_dim))
+                                .child("思考中"),
+                        )
                         // 静态圆点一眼就被当成装饰；让它呼吸起来，
                         // 才看得出"这东西还活着"
                         .child(
                             div()
                                 .size(px(6.0))
                                 .rounded_full()
-                                .bg(rgb(BRAND))
+                                .bg(rgb(palette().brand))
                                 .with_animation(
                                     "thinking-dot",
                                     gpui_kit::Animation::new(std::time::Duration::from_millis(
@@ -1195,7 +1175,7 @@ impl ChatView {
                     .w(px(7.0))
                     .h(px(15.0))
                     .rounded(px(2.0))
-                    .bg(rgb(BRAND))
+                    .bg(rgb(palette().brand))
                     .with_animation(
                         "stream-caret",
                         gpui_kit::Animation::new(std::time::Duration::from_millis(900))
@@ -1255,8 +1235,8 @@ impl ChatView {
         let mut menu = div()
             .rounded(px(10.0))
             .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(BG_MAIN))
+            .border_color(rgb(palette().border))
+            .bg(rgb(palette().bg_main))
             .p_1()
             .flex()
             .flex_col()
@@ -1265,7 +1245,7 @@ impl ChatView {
                     .px_2()
                     .py_1()
                     .text_xs()
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(palette().text_dim))
                     .child(format!("{hint}  ↑↓ 选择 · Enter 确认 · Esc 取消")),
             );
 
@@ -1289,7 +1269,7 @@ impl ChatView {
                 .py_1()
                 .rounded(px(6.0));
             if picked {
-                row = row.bg(rgb(BG_HOVER));
+                row = row.bg(rgb(palette().bg_hover));
             }
             menu = menu.child(
                 row.child(div().text_xs().child(if self.slash_open {
@@ -1304,7 +1284,11 @@ impl ChatView {
                         .flex_1()
                         .min_w(px(0.0))
                         .text_xs()
-                        .text_color(if picked { rgb(TEXT) } else { rgb(TEXT_MUTED) })
+                        .text_color(if picked {
+                            rgb(palette().text)
+                        } else {
+                            rgb(palette().text_muted)
+                        })
                         .overflow_hidden()
                         .child(label),
                 )
@@ -2909,7 +2893,7 @@ fn section_label(text: &str) -> impl IntoElement {
         .pb_1()
         .text_size(px(11.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT_DIM))
+        .text_color(rgb(palette().text_dim))
         .child(text.to_string())
 }
 
@@ -2921,7 +2905,7 @@ fn role_label(text: &str) -> impl IntoElement {
     div()
         .text_size(px(11.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(BRAND))
+        .text_color(rgb(palette().brand))
         .child(text.to_string())
 }
 
@@ -3114,12 +3098,12 @@ fn render_preview(p: &ToolPreview, idx: usize, i: usize) -> AnyElement {
                 // 而且用户扫一眼就知道这条命令是为了什么
                 Some(d) => div()
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().text_muted))
                     .child(format!("在终端执行 · {d}"))
                     .into_any_element(),
                 None => div()
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().text_muted))
                     .child("在终端执行")
                     .into_any_element(),
             })
@@ -3130,7 +3114,7 @@ fn render_preview(p: &ToolPreview, idx: usize, i: usize) -> AnyElement {
                 )
                 .text_size(px(12.5))
                 .line_height(px(19.0))
-                .text_color(rgb(TEXT))
+                .text_color(rgb(palette().text))
                 .style(md_style_flat(1.0)),
             )
             .into_any_element(),
@@ -3141,7 +3125,7 @@ fn render_preview(p: &ToolPreview, idx: usize, i: usize) -> AnyElement {
         )
         .text_size(px(12.5))
         .line_height(px(19.0))
-        .text_color(rgb(TEXT))
+        .text_color(rgb(palette().text))
         .style(md_style_flat(1.0))
         .into_any_element(),
 
@@ -3151,17 +3135,17 @@ fn render_preview(p: &ToolPreview, idx: usize, i: usize) -> AnyElement {
                 .flex_col()
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(BORDER_SOFT))
-                .bg(rgb(BG_TOOL))
+                .border_color(rgb(palette().border_soft))
+                .bg(rgb(palette().bg_tool))
                 .px_2()
                 .py_1()
                 .font_family(MONO)
                 .text_size(px(12.0));
             for line in lines {
                 let (sign, fg, bg) = match line.kind {
-                    DiffKind::Same => ("  ", TEXT_MUTED, None),
-                    DiffKind::Removed => ("- ", DANGER, Some(DANGER_SOFT)),
-                    DiffKind::Added => ("+ ", OK, Some(OK_SOFT)),
+                    DiffKind::Same => ("  ", palette().text_muted, None),
+                    DiffKind::Removed => ("- ", palette().danger, Some(palette().danger_soft)),
+                    DiffKind::Added => ("+ ", palette().ok, Some(palette().ok_soft)),
                 };
                 let mut row = div().flex().gap_1().child(
                     div()
@@ -3222,14 +3206,14 @@ fn md_style_flat(scale: f32) -> TextViewStyle {
     // 白底托在灰卡上，再用一道浅边勾出范围：
     // 纯靠底色差分层在浅色主题下几乎看不出来
     let s = StyleRefinement {
-        background: Some(rgb(BG_MAIN).into()),
+        background: Some(rgb(palette().bg_main).into()),
         border_widths: EdgesRefinement {
             top: Some(AbsoluteLength::from(px(1.))),
             right: Some(AbsoluteLength::from(px(1.))),
             bottom: Some(AbsoluteLength::from(px(1.))),
             left: Some(AbsoluteLength::from(px(1.))),
         },
-        border_color: Some(rgb(BORDER_SOFT).into()),
+        border_color: Some(rgb(palette().border_soft).into()),
         ..Default::default()
     };
     md_style(scale).code_block(s)
@@ -3356,7 +3340,7 @@ impl ChatView {
                                 .max_w(px(240.0))
                                 .rounded(px(8.0))
                                 .border_1()
-                                .border_color(rgb(BORDER)),
+                                .border_color(rgb(palette().border)),
                         );
                     }
                     col = col.child(row);
@@ -3373,7 +3357,7 @@ impl ChatView {
                         )
                         .text_size(px(USER_FONT * scale))
                         .line_height(px(MSG_LINE * scale))
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(palette().text))
                         .style(md_style(scale)),
                     );
                 }
@@ -3395,7 +3379,7 @@ impl ChatView {
                             // 中性灰底，不用品牌色：一句用户提问不值得占用
                             // 全站最重的那个颜色。品牌蓝留给发送按钮和
                             // 侧栏选中条，那里才需要"看这里"
-                            .bg(rgb(BG_TOOL))
+                            .bg(rgb(palette().bg_tool))
                             .px_4()
                             .py_3()
                             .child(col.context_menu(copy_context_menu(m.text.clone()))),
@@ -3475,11 +3459,11 @@ impl ChatView {
                     .count();
 
                 let (dot_bg, dot_fg) = if failed > 0 {
-                    (DANGER_SOFT, DANGER)
+                    (palette().danger_soft, palette().danger)
                 } else if done == total {
-                    (OK_SOFT, OK)
+                    (palette().ok_soft, palette().ok)
                 } else {
-                    (BRAND_SOFT, BRAND)
+                    (palette().brand_soft, palette().brand)
                 };
 
                 let head = div()
@@ -3489,7 +3473,7 @@ impl ChatView {
                     .px_3()
                     .py_2()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .hover(|s| s.bg(rgb(palette().bg_hover)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
@@ -3501,7 +3485,7 @@ impl ChatView {
                         }),
                     )
                     .child(
-                        div().text_color(rgb(TEXT_DIM)).child(
+                        div().text_color(rgb(palette().text_dim)).child(
                             Icon::new(if expanded {
                                 IconName::ChevronDown
                             } else {
@@ -3514,13 +3498,13 @@ impl ChatView {
                         Icon::default()
                             .path("icons/wrench.svg")
                             .text_size(px(13.0))
-                            .text_color(rgb(TEXT_MUTED)),
+                            .text_color(rgb(palette().text_muted)),
                     )
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child(if total == 1 {
                                 "1 个工具调用".to_string()
                             } else {
@@ -3534,9 +3518,9 @@ impl ChatView {
                             // 而且在"进行中"的时候失败就已经发生了，
                             // 等整组跑完再标红，用户已经错过时机
                             .text_color(if failed > 0 {
-                                rgb(DANGER)
+                                rgb(palette().danger)
                             } else {
-                                rgb(TEXT_MUTED)
+                                rgb(palette().text_muted)
                             })
                             .child(if done < total {
                                 format!("进行中 {done}/{total}")
@@ -3578,11 +3562,11 @@ impl ChatView {
                     .flex_col()
                     .rounded(px(10.0))
                     .border_1()
-                    .border_color(rgb(BORDER_SOFT))
-                    // 底色要比主背景深一档：之前用 BG_RESULT（近白）配
+                    .border_color(rgb(palette().border_soft))
+                    // 底色要比主背景深一档：之前用 `bg_result`（近白）配
                     // 极淡边框，卡片在白底上根本"浮"不起来，看起来像
                     // 正文里一段普通的缩进
-                    .bg(rgb(BG_TOOL))
+                    .bg(rgb(palette().bg_tool))
                     .overflow_hidden()
                     .child(head);
 
@@ -3600,9 +3584,9 @@ impl ChatView {
                         let step_open = self.expanded_tools.contains(&step_key);
 
                         let (s_dot_bg, s_dot_fg) = match &step.result {
-                            None => (BRAND_SOFT, BRAND),
-                            Some(r) if r.ok => (OK_SOFT, OK),
-                            Some(_) => (DANGER_SOFT, DANGER),
+                            None => (palette().brand_soft, palette().brand),
+                            Some(r) if r.ok => (palette().ok_soft, palette().ok),
+                            Some(_) => (palette().danger_soft, palette().danger),
                         };
 
                         let mut head = div()
@@ -3612,7 +3596,7 @@ impl ChatView {
                             .px_3()
                             .py_2()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .hover(|s| s.bg(rgb(palette().bg_hover)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener({
@@ -3627,7 +3611,7 @@ impl ChatView {
                                 }),
                             )
                             .child(
-                                div().text_color(rgb(TEXT_DIM)).child(
+                                div().text_color(rgb(palette().text_dim)).child(
                                     Icon::new(if step_open {
                                         IconName::ChevronDown
                                     } else {
@@ -3641,7 +3625,7 @@ impl ChatView {
                                     .flex_none()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(palette().text))
                                     .child(if step.name.is_empty() {
                                         "工具".to_string()
                                     } else {
@@ -3651,9 +3635,9 @@ impl ChatView {
 
                         if !step.risk.is_empty() {
                             let (bg, fg) = match step.risk.as_str() {
-                                "高危" => (DANGER_SOFT, DANGER),
-                                "有影响" => (BRAND_SOFT, BRAND),
-                                _ => (BG_HOVER, TEXT_MUTED),
+                                "高危" => (palette().danger_soft, palette().danger),
+                                "有影响" => (palette().brand_soft, palette().brand),
+                                _ => (palette().bg_hover, palette().text_muted),
                             };
                             head = head.child(pill(step.risk.clone(), bg, fg));
                         }
@@ -3667,9 +3651,9 @@ impl ChatView {
                                 div()
                                     .flex_none()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(palette().text_muted))
                                     .cursor_pointer()
-                                    .hover(|s| s.text_color(rgb(BRAND)))
+                                    .hover(|s| s.text_color(rgb(palette().brand)))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
@@ -3694,7 +3678,7 @@ impl ChatView {
                                     .min_w(px(0.0))
                                     .truncate()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(palette().text_muted))
                                     .child(about.to_string()),
                             );
                         }
@@ -3736,8 +3720,8 @@ impl ChatView {
                             .flex_col()
                             .rounded_md()
                             .border_1()
-                            .border_color(rgb(BORDER_SOFT))
-                            .bg(rgb(BG_MAIN))
+                            .border_color(rgb(palette().border_soft))
+                            .bg(rgb(palette().bg_main))
                             .overflow_hidden()
                             .child(head);
 
@@ -3755,7 +3739,7 @@ impl ChatView {
                                     )
                                     .text_size(px(12.5))
                                     .line_height(px(19.0))
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(palette().text))
                                     .style(md_style_flat(1.0)),
                                 );
                             }
@@ -3771,7 +3755,7 @@ impl ChatView {
                                         )
                                         .text_size(px(12.5))
                                         .line_height(px(19.0))
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(palette().text_muted))
                                         .style(md_style_flat(1.0)),
                                     );
                                 }
@@ -3817,7 +3801,7 @@ impl ChatView {
                     .ml_10()
                     .pl_3()
                     .border_l_2()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(palette().border))
                     .py_1()
                     .flex()
                     .items_center()
@@ -3826,14 +3810,14 @@ impl ChatView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().text_muted))
                             .child(format!("⟡ {agent}")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .font_family(MONO)
-                            .text_color(rgb(TEXT_DIM))
+                            .text_color(rgb(palette().text_dim))
                             .child(name.clone()),
                     )
                     .child(
@@ -3841,7 +3825,7 @@ impl ChatView {
                             .flex_1()
                             .min_w(px(0.0))
                             .text_xs()
-                            .text_color(rgb(TEXT_DIM))
+                            .text_color(rgb(palette().text_dim))
                             .overflow_hidden()
                             .child(args.clone()),
                     )
@@ -3859,8 +3843,8 @@ impl ChatView {
                     .w_full()
                     .rounded_lg()
                     .border_1()
-                    .border_color(rgb(BORDER_SOFT))
-                    .bg(rgb(BG_TOOL))
+                    .border_color(rgb(palette().border_soft))
+                    .bg(rgb(palette().bg_tool))
                     .overflow_hidden()
                     .child(
                         div()
@@ -3870,7 +3854,7 @@ impl ChatView {
                             .px_3()
                             .py_2()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .hover(|s| s.bg(rgb(palette().bg_hover)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener({
@@ -3885,7 +3869,7 @@ impl ChatView {
                                 }),
                             )
                             .child(
-                                div().text_color(rgb(TEXT_DIM)).child(
+                                div().text_color(rgb(palette().text_dim)).child(
                                     Icon::new(if expanded {
                                         IconName::ChevronDown
                                     } else {
@@ -3897,18 +3881,18 @@ impl ChatView {
                             .child(
                                 Icon::new(IconName::Brain)
                                     .text_size(px(12.0))
-                                    .text_color(rgb(TEXT_DIM)),
+                                    .text_color(rgb(palette().text_dim)),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(palette().text_muted))
                                     .child("思考过程"),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_DIM))
+                                    .text_color(rgb(palette().text_dim))
                                     .child(format!("· {chars} 字")),
                             )
                             .child(div().flex_1()),
@@ -3923,7 +3907,7 @@ impl ChatView {
                             )
                             .text_size(px(12.5))
                             .line_height(px(19.0))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().text_muted))
                             .style(md_style_flat(1.0)),
                         ),
                     );
@@ -3939,7 +3923,11 @@ impl ChatView {
                 // 处理建议裁没，只剩中间一段谁也看不懂的原文。
                 if zex_app::system_banner_is_long(&m.text) {
                     let danger = m.text.starts_with('✗');
-                    let muted = if danger { DANGER } else { TEXT_MUTED };
+                    let muted = if danger {
+                        palette().danger
+                    } else {
+                        palette().text_muted
+                    };
                     div()
                         .w_full()
                         .flex()
@@ -3952,8 +3940,16 @@ impl ChatView {
                                 .py_2()
                                 .rounded_lg()
                                 .border_1()
-                                .border_color(rgb(if danger { DANGER_SOFT } else { BORDER_SOFT }))
-                                .bg(rgb(if danger { DANGER_SOFT } else { BG_TOOL }))
+                                .border_color(rgb(if danger {
+                                    palette().danger_soft
+                                } else {
+                                    palette().border_soft
+                                }))
+                                .bg(rgb(if danger {
+                                    palette().danger_soft
+                                } else {
+                                    palette().bg_tool
+                                }))
                                 .child(
                                     // 用 markdown 而不是裸文本：系统消息里
                                     // 常带反引号和路径，顺手渲染成码字更好读
@@ -3978,9 +3974,9 @@ impl ChatView {
                                 .px_3()
                                 .py_1()
                                 .rounded_full()
-                                .bg(rgb(BG_TOOL))
+                                .bg(rgb(palette().bg_tool))
                                 .text_xs()
-                                .text_color(rgb(TEXT_DIM))
+                                .text_color(rgb(palette().text_dim))
                                 .child(m.text.clone()),
                         )
                         .into_any_element()
@@ -4038,10 +4034,15 @@ impl ChatView {
                     div()
                         .text_2xl()
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(palette().text))
                         .child("工作台"),
                 )
-                .child(div().text_sm().text_color(rgb(TEXT_MUTED)).child(headline)),
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette().text_muted))
+                        .child(headline),
+                ),
         );
 
         // ─── 新任务输入 ───
@@ -4073,19 +4074,19 @@ impl ChatView {
                     .gap_3()
                     .p_5()
                     .rounded_lg()
-                    .bg(rgb(BG_TOOL))
+                    .bg(rgb(palette().bg_tool))
                     .border_1()
-                    .border_color(rgb(BORDER_SOFT))
+                    .border_color(rgb(palette().border_soft))
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().text_muted))
                             .child("你可以让它读文件、跑命令、查资料。比如："),
                     )
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child("「分析一下这个项目的依赖」「把 /tmp 里的日志整理成要点」"),
                     ),
             );
@@ -4105,7 +4106,7 @@ impl ChatView {
             div()
                 .text_xs()
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(palette().text_muted))
                 .child(title.to_uppercase()),
         );
         for t in tasks {
@@ -4128,14 +4129,16 @@ impl ChatView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(TEXT).opacity(0.35))
+            // 遮罩用固定的 overlay 而不是正文色：正文在深色主题下是浅的，
+            // 拿它压暗会变成"把底下打亮"，意思正好反了
+            .bg(rgb(palette().overlay).opacity(0.35))
             .child(
                 div()
                     .w(px(400.0))
                     .rounded_lg()
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(BG_MAIN))
+                    .border_color(rgb(palette().border))
+                    .bg(rgb(palette().bg_main))
                     .p_5()
                     .flex()
                     .flex_col()
@@ -4144,13 +4147,13 @@ impl ChatView {
                         div()
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child("还有任务在跑"),
                     )
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().text_muted))
                             .child(if running > 0 {
                                 format!("{running} 个子智能体正在执行。现在关闭会中断它们，已完成的进度会保留。")
                             } else {
@@ -4208,24 +4211,30 @@ impl ChatView {
             .h(px(36.0))
             .flex_none()
             .border_b_1()
-            .border_color(rgb(BORDER_SOFT))
+            .border_color(rgb(palette().border_soft))
             .overflow_hidden();
 
         for (i, tab) in rp.tabs.iter().enumerate() {
             let is_active = i == active;
             let (dot, dot_bg) = match tab {
                 PanelTab::SubAgent(p) => match p.status.as_str() {
-                    "执行中" => (BRAND, BRAND_SOFT),
-                    "已完成" => (OK, OK_SOFT),
-                    "失败" => (DANGER, DANGER_SOFT),
-                    _ => (TEXT_DIM, BG_HOVER),
+                    "执行中" => (palette().brand, palette().brand_soft),
+                    "已完成" => (palette().ok, palette().ok_soft),
+                    "失败" => (palette().danger, palette().danger_soft),
+                    _ => (palette().text_dim, palette().bg_hover),
                 },
-                PanelTab::File(_) => (TEXT_DIM, BG_HOVER),
+                PanelTab::File(_) => (palette().text_dim, palette().bg_hover),
                 // 按前缀判断：状态后面可能带补充说明（"就绪 · 已重载"）
-                PanelTab::Extension(e) if e.status.starts_with("运行中") => (BRAND, BRAND_SOFT),
-                PanelTab::Extension(e) if e.status.starts_with("失败") => (DANGER, DANGER_SOFT),
-                PanelTab::Extension(e) if e.status.starts_with("就绪") => (OK, OK_SOFT),
-                PanelTab::Extension(_) => (TEXT_DIM, BG_HOVER),
+                PanelTab::Extension(e) if e.status.starts_with("运行中") => {
+                    (palette().brand, palette().brand_soft)
+                }
+                PanelTab::Extension(e) if e.status.starts_with("失败") => {
+                    (palette().danger, palette().danger_soft)
+                }
+                PanelTab::Extension(e) if e.status.starts_with("就绪") => {
+                    (palette().ok, palette().ok_soft)
+                }
+                PanelTab::Extension(_) => (palette().text_dim, palette().bg_hover),
             };
 
             let chip = div()
@@ -4238,8 +4247,12 @@ impl ChatView {
                 .cursor_pointer()
                 .min_w(px(0.0))
                 // 激活页常亮，其余 hover 才亮
-                .bg(rgb(if is_active { BG_HOVER } else { BG_MAIN }))
-                .hover(|s| s.bg(rgb(BG_HOVER)))
+                .bg(rgb(if is_active {
+                    palette().bg_hover
+                } else {
+                    palette().bg_main
+                }))
+                .hover(|s| s.bg(rgb(palette().bg_hover)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
@@ -4256,7 +4269,11 @@ impl ChatView {
                         .max_w(px(170.0))
                         .truncate()
                         .text_xs()
-                        .text_color(rgb(if is_active { TEXT } else { TEXT_MUTED }))
+                        .text_color(rgb(if is_active {
+                            palette().text
+                        } else {
+                            palette().text_muted
+                        }))
                         .child(tab.title()),
                 )
                 .child(
@@ -4279,7 +4296,7 @@ impl ChatView {
                         .child(
                             Icon::new(IconName::Close)
                                 .text_size(px(10.0))
-                                .text_color(rgb(TEXT_DIM)),
+                                .text_color(rgb(palette().text_dim)),
                         ),
                 );
 
@@ -4305,7 +4322,7 @@ impl ChatView {
             .cursor_col_resize()
             // 常态和面板同色（看着就是一条边），
             // 悬停才亮出来 —— 否则一条 5px 的色带天天杵在那儿太吵
-            .hover(|s| s.bg(rgb(BRAND_BORDER)))
+            .hover(|s| s.bg(rgb(palette().brand_border)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _w, cx| {
@@ -4324,9 +4341,9 @@ impl ChatView {
             .flex_row()
             // 和主对话区同色：靠左边框划界就够了，
             // 再叠一层底色反而显得是两个不相干的窗口
-            .bg(rgb(BG_MAIN))
+            .bg(rgb(palette().bg_main))
             .border_l_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(palette().border))
             .child(handle)
             .child(
                 div()
@@ -4375,7 +4392,7 @@ impl ChatView {
                             div()
                                 .text_size(px(13.0))
                                 .line_height(px(21.0))
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(palette().text_muted))
                                 .child(buf.clone()),
                         ),
                 );
@@ -4392,7 +4409,7 @@ impl ChatView {
                     .px_4()
                     .py_2()
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().text_muted))
                     .child(panel.description.clone()),
             )
             .child(body)
@@ -4436,9 +4453,9 @@ impl ChatView {
             .gap_2()
             .px_3()
             .py_3()
-            .bg(rgb(BG_TOOL))
+            .bg(rgb(palette().bg_tool))
             .border_b_1()
-            .border_color(rgb(BRAND))
+            .border_color(rgb(palette().brand))
             .child(
                 div()
                     .flex()
@@ -4448,13 +4465,13 @@ impl ChatView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(BRAND))
+                            .text_color(rgb(palette().brand))
                             .child(format!("`{}` 想访问网络", e.id)),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_DIM))
+                            .text_color(rgb(palette().text_dim))
                             .child("需你确认后才会生效"),
                     ),
             )
@@ -4462,13 +4479,13 @@ impl ChatView {
                 div()
                     .text_xs()
                     .font_family(MONO)
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().text_muted))
                     .child(hosts.join("、")),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(palette().text_dim))
                     .child("只放行上面这几条；随时可在「设置 → 应用」里撤销。"),
             )
             .child(
@@ -4482,10 +4499,10 @@ impl ChatView {
                             .py_1()
                             .rounded(px(5.0))
                             .cursor_pointer()
-                            .bg(rgb(OK_SOFT))
+                            .bg(rgb(palette().ok_soft))
                             .text_xs()
-                            .text_color(rgb(OK))
-                            .hover(|st| st.bg(rgb(BG_HOVER)))
+                            .text_color(rgb(palette().ok))
+                            .hover(|st| st.bg(rgb(palette().bg_hover)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _: &MouseDownEvent, w, cx| {
@@ -4501,8 +4518,8 @@ impl ChatView {
                             .rounded(px(5.0))
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(rgb(TEXT_DIM))
-                            .hover(|st| st.bg(rgb(BG_HOVER)))
+                            .text_color(rgb(palette().text_dim))
+                            .hover(|st| st.bg(rgb(palette().bg_hover)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _: &MouseDownEvent, w, cx| {
@@ -4537,9 +4554,9 @@ impl ChatView {
             .gap_2()
             .px_3()
             .py_3()
-            .bg(rgb(BG_TOOL))
+            .bg(rgb(palette().bg_tool))
             .border_b_1()
-            .border_color(rgb(BRAND))
+            .border_color(rgb(palette().brand))
             .child(
                 div()
                     .flex()
@@ -4549,17 +4566,17 @@ impl ChatView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(BRAND))
+                            .text_color(rgb(palette().brand))
                             .child(format!("`{}` 想{what}", e.id)),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_DIM))
+                            .text_color(rgb(palette().text_dim))
                             .child("需你确认后才会生效"),
                     ),
             )
-            .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(
+            .child(div().text_xs().text_color(rgb(palette().text_dim)).child(
                 "剪贴板里可能有密码、私钥、别处复制来的私事。准许后它随时可读，随时可在侧栏撤销。",
             ))
             .child(
@@ -4573,10 +4590,10 @@ impl ChatView {
                             .py_1()
                             .rounded(px(5.0))
                             .cursor_pointer()
-                            .bg(rgb(OK_SOFT))
+                            .bg(rgb(palette().ok_soft))
                             .text_xs()
-                            .text_color(rgb(OK))
-                            .hover(|st| st.bg(rgb(BG_HOVER)))
+                            .text_color(rgb(palette().ok))
+                            .hover(|st| st.bg(rgb(palette().bg_hover)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _: &MouseDownEvent, w, cx| {
@@ -4592,8 +4609,8 @@ impl ChatView {
                             .rounded(px(5.0))
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(rgb(TEXT_DIM))
-                            .hover(|st| st.bg(rgb(BG_HOVER)))
+                            .text_color(rgb(palette().text_dim))
+                            .hover(|st| st.bg(rgb(palette().bg_hover)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _: &MouseDownEvent, w, cx| {
@@ -4623,20 +4640,25 @@ impl ChatView {
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(DANGER))
+                        .text_color(rgb(palette().danger))
                         .child(format!("应用 `{}` 未能加载", e.id)),
                 )
                 .child(
                     div()
                         .font_family(MONO)
                         .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette().text_muted))
                         .child(err.clone()),
                 )
-                .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(format!(
-                    "目录：{}",
-                    zex_extension::extensions_dir().join(&e.id).display()
-                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_dim))
+                        .child(format!(
+                            "目录：{}",
+                            zex_extension::extensions_dir().join(&e.id).display()
+                        )),
+                )
                 .into_any_element();
         }
 
@@ -4647,7 +4669,7 @@ impl ChatView {
                 .items_center()
                 .justify_center()
                 .text_xs()
-                .text_color(rgb(TEXT_DIM))
+                .text_color(rgb(palette().text_dim))
                 .child("正在加载…")
                 .into_any_element();
         };
@@ -4663,11 +4685,11 @@ impl ChatView {
             body = body.child(
                 div()
                     .border_t_1()
-                    .border_color(rgb(BORDER_SOFT))
+                    .border_color(rgb(palette().border_soft))
                     .px_3()
                     .py_1()
                     .text_xs()
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(palette().text_dim))
                     .child(e.status.clone()),
             );
         }
@@ -5132,12 +5154,17 @@ impl ChatView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().text_muted))
                     .child(f.path.clone()),
             );
 
         if let Some(note) = &f.note {
-            body = body.child(div().text_xs().text_color(rgb(DANGER)).child(note.clone()));
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette().danger))
+                    .child(note.clone()),
+            );
         }
 
         if !f.content.trim().is_empty() {
@@ -5148,7 +5175,7 @@ impl ChatView {
                 )
                 .text_size(px(12.5))
                 .line_height(px(19.0))
-                .text_color(rgb(TEXT))
+                .text_color(rgb(palette().text))
                 .style(md_style_flat(1.0)),
             );
         }
@@ -5164,11 +5191,11 @@ impl ChatView {
         use zex_store::tasks::TaskStatus;
 
         let (dot, dot_bg) = match t.status {
-            TaskStatus::Running => (BRAND, BRAND_SOFT),
-            TaskStatus::Queued => (TEXT_MUTED, BG_HOVER),
-            TaskStatus::Completed => (OK, OK_SOFT),
-            TaskStatus::Failed => (DANGER, DANGER_SOFT),
-            TaskStatus::Cancelled => (TEXT_DIM, BG_HOVER),
+            TaskStatus::Running => (palette().brand, palette().brand_soft),
+            TaskStatus::Queued => (palette().text_muted, palette().bg_hover),
+            TaskStatus::Completed => (palette().ok, palette().ok_soft),
+            TaskStatus::Failed => (palette().danger, palette().danger_soft),
+            TaskStatus::Cancelled => (palette().text_dim, palette().bg_hover),
         };
 
         // 标题优先用任务自带的，没有就截 prompt 首行
@@ -5201,9 +5228,9 @@ impl ChatView {
             .gap_1()
             .p_4()
             .rounded_lg()
-            .bg(rgb(BG_TOOL))
+            .bg(rgb(palette().bg_tool))
             .border_1()
-            .border_color(rgb(BORDER_SOFT))
+            .border_color(rgb(palette().border_soft))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -5230,7 +5257,7 @@ impl ChatView {
                             .min_w(px(0.0))
                             .truncate()
                             .text_sm()
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child(label),
                     )
                     .child(
@@ -5254,7 +5281,7 @@ impl ChatView {
                         div()
                             .flex_none()
                             .text_xs()
-                            .text_color(rgb(TEXT_DIM))
+                            .text_color(rgb(palette().text_dim))
                             .child(when),
                     ),
             );
@@ -5264,7 +5291,7 @@ impl ChatView {
                 div()
                     .pl(px(14.0))
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().text_muted))
                     .child(detail),
             );
         }
@@ -5339,9 +5366,9 @@ impl ChatView {
             .flex_none()
             .h(px(38.0))
             .w_full()
-            .bg(rgb(BG_SIDEBAR))
+            .bg(rgb(palette().bg_sidebar))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(palette().border))
             // 整条都是拖动区：双击最大化，单击跟手拖走
             .on_mouse_down(
                 MouseButton::Left,
@@ -5385,7 +5412,7 @@ impl ChatView {
                 div()
                     .text_size(px(15.0))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(palette().text))
                     .child("Zex"),
             )
             .child(div().flex_1());
@@ -5416,14 +5443,14 @@ impl ChatView {
                         );
                     // 关闭键 hover 变红，警告意味明确
                     let base = if danger {
-                        base.hover(|s| s.bg(rgb(DANGER)))
+                        base.hover(|s| s.bg(rgb(palette().danger)))
                     } else {
-                        base.hover(|s| s.bg(rgb(BG_HOVER)))
+                        base.hover(|s| s.bg(rgb(palette().bg_hover)))
                     };
                     base.child(
                         Icon::new(icon)
                             .text_size(px(13.0))
-                            .text_color(rgb(TEXT_MUTED)),
+                            .text_color(rgb(palette().text_muted)),
                     )
                 };
 
@@ -5464,7 +5491,7 @@ impl ChatView {
             .gap_1()
             .p_3()
             .border_r_1()
-            .border_color(rgb(BORDER_SOFT));
+            .border_color(rgb(palette().border_soft));
 
         for (t, label, hint) in items {
             let active = t == tab;
@@ -5476,7 +5503,7 @@ impl ChatView {
                 .py_2()
                 .rounded(px(8.0))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(BG_HOVER)))
+                .hover(|s| s.bg(rgb(palette().bg_hover)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
@@ -5494,16 +5521,25 @@ impl ChatView {
                     }),
                 );
             if active {
-                row = row.bg(rgb(BG_HOVER));
+                row = row.bg(rgb(palette().bg_hover));
             }
             nav = nav.child(
                 row.child(
                     div()
                         .text_sm()
-                        .text_color(rgb(if active { TEXT } else { TEXT_MUTED }))
+                        .text_color(rgb(if active {
+                            palette().text
+                        } else {
+                            palette().text_muted
+                        }))
                         .child(label),
                 )
-                .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(hint)),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_dim))
+                        .child(hint),
+                ),
             );
         }
 
@@ -5549,7 +5585,7 @@ impl ChatView {
                         div()
                             .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child("模型"),
                     )
                     .child(div().flex_1())
@@ -5566,7 +5602,7 @@ impl ChatView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(palette().text_dim))
                     .child(format!("配置文件：{}", cfg_path.display())),
             );
 
@@ -5585,14 +5621,14 @@ impl ChatView {
                     .gap_3()
                     .rounded_lg()
                     .border_1()
-                    .border_color(rgb(DANGER))
-                    .bg(rgb(DANGER_SOFT))
+                    .border_color(rgb(palette().danger))
+                    .bg(rgb(palette().danger_soft))
                     .px_4()
                     .py_3()
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(DANGER))
+                            .text_color(rgb(palette().danger))
                             .child(format!("删除 provider `{n}`？它下面的模型也会一并消失。")),
                     )
                     .child(div().flex_1())
@@ -5624,11 +5660,11 @@ impl ChatView {
                     div()
                         .rounded_lg()
                         .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(BG_TOOL))
+                        .border_color(rgb(palette().border))
+                        .bg(rgb(palette().bg_tool))
                         .p_4()
                         .text_sm()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette().text_muted))
                         .child("还没有任何 provider。点上面的「添加 provider」开始。"),
                 )
                 .into_any_element();
@@ -5642,8 +5678,8 @@ impl ChatView {
                 .gap_2()
                 .rounded_lg()
                 .border_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(BG_MAIN))
+                .border_color(rgb(palette().border))
+                .bg(rgb(palette().bg_main))
                 .p_4()
                 .child(
                     div()
@@ -5654,10 +5690,14 @@ impl ChatView {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT))
+                                .text_color(rgb(palette().text))
                                 .child(name.clone()),
                         )
-                        .child(pill(entry.kind.clone(), BG_HOVER, TEXT_MUTED))
+                        .child(pill(
+                            entry.kind.clone(),
+                            palette().bg_hover,
+                            palette().text_muted,
+                        ))
                         .child(div().flex_1())
                         .child(
                             Button::new(ElementId::Name(format!("edit-{name}").into()))
@@ -5690,7 +5730,7 @@ impl ChatView {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_DIM))
+                        .text_color(rgb(palette().text_dim))
                         .child(entry.base_url.clone()),
                 )
                 .child(match &entry.api_key_env {
@@ -5699,7 +5739,7 @@ impl ChatView {
                         let set = std::env::var(env).is_ok();
                         div()
                             .text_xs()
-                            .text_color(rgb(if set { OK } else { DANGER }))
+                            .text_color(rgb(if set { palette().ok } else { palette().danger }))
                             .child(format!(
                                 "{} {}",
                                 if set {
@@ -5712,7 +5752,7 @@ impl ChatView {
                     }
                     None => div()
                         .text_xs()
-                        .text_color(rgb(TEXT_DIM))
+                        .text_color(rgb(palette().text_dim))
                         .child("未声明 api_key_env（适用于本地模型）"),
                 });
 
@@ -5731,7 +5771,7 @@ impl ChatView {
                 list = list.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_DIM))
+                        .text_color(rgb(palette().text_dim))
                         .child("还没有配置模型"),
                 );
             }
@@ -5760,17 +5800,17 @@ impl ChatView {
                         div()
                             .font_family(MONO)
                             .text_sm()
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child(m.clone()),
                     )
                     .child(div().flex_1());
                 if is_default {
-                    row = row.child(pill("默认".to_string(), OK_SOFT, OK));
+                    row = row.child(pill("默认".to_string(), palette().ok_soft, palette().ok));
                 } else {
                     row = row.child(
                         div()
                             .text_xs()
-                            .text_color(rgb(BRAND))
+                            .text_color(rgb(palette().brand))
                             .cursor_pointer()
                             .hover(|s| s.underline())
                             .on_mouse_down(
@@ -5795,7 +5835,7 @@ impl ChatView {
                         row = row.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(TEXT_DIM))
+                                .text_color(rgb(palette().text_dim))
                                 .child(bits.join(" · ")),
                         );
                     }
@@ -5805,7 +5845,7 @@ impl ChatView {
                 row = row.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(BRAND))
+                        .text_color(rgb(palette().brand))
                         .cursor_pointer()
                         .hover(|s| s.underline())
                         .on_mouse_down(
@@ -5819,9 +5859,9 @@ impl ChatView {
                 row = row.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_DIM))
+                        .text_color(rgb(palette().text_dim))
                         .cursor_pointer()
-                        .hover(|s| s.text_color(rgb(DANGER)))
+                        .hover(|s| s.text_color(rgb(palette().danger)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
@@ -5844,12 +5884,12 @@ impl ChatView {
                             .mb_2()
                             .rounded_md()
                             .border_1()
-                            .border_color(rgb(BRAND))
+                            .border_color(rgb(palette().brand))
                             .p_3()
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(palette().text_muted))
                                     .child(format!("{pname}/{m} 的参数（留空 = 用服务端默认）")),
                             )
                             .child(Input::new(&self.pf_temperature))
@@ -5899,7 +5939,7 @@ impl ChatView {
                 list = list.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(BRAND))
+                        .text_color(rgb(palette().brand))
                         .cursor_pointer()
                         .hover(|s| s.underline())
                         .py_1()
@@ -5936,7 +5976,7 @@ impl ChatView {
                     div().pt_2().child(
                         div()
                             .text_xs()
-                            .text_color(rgb(BRAND))
+                            .text_color(rgb(palette().brand))
                             .cursor_pointer()
                             .hover(|s| s.underline())
                             .on_mouse_down(
@@ -5979,7 +6019,7 @@ impl ChatView {
                 head = head.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_DIM))
+                        .text_color(rgb(palette().text_dim))
                         .child(format!("models.dev · {} 个 provider", cat.providers.len())),
                 );
             }
@@ -5987,7 +6027,7 @@ impl ChatView {
                 head = head.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette().text_muted))
                         .child("正在拉取 models.dev 目录…"),
                 );
             }
@@ -5995,7 +6035,7 @@ impl ChatView {
                 head = head.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(DANGER))
+                        .text_color(rgb(palette().danger))
                         .child(format!("目录拉取失败：{e}")),
                 );
             }
@@ -6003,7 +6043,7 @@ impl ChatView {
                 head = head.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_DIM))
+                        .text_color(rgb(palette().text_dim))
                         .child("目录未加载"),
                 );
             }
@@ -6013,7 +6053,7 @@ impl ChatView {
             head = head.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(BRAND))
+                    .text_color(rgb(palette().brand))
                     .cursor_pointer()
                     .hover(|s| s.underline())
                     .on_mouse_down(
@@ -6033,7 +6073,7 @@ impl ChatView {
                 col = col.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(OK))
+                        .text_color(rgb(palette().ok))
                         .child(format!("已选 `{id}`，保存时会连同它的模型一起加入")),
                 );
             }
@@ -6058,7 +6098,7 @@ impl ChatView {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_DIM))
+                        .text_color(rgb(palette().text_dim))
                         .child(format!("没有匹配 `{q}` 的 provider —— 继续手填下面的字段")),
                 )
                 .into_any_element();
@@ -6071,7 +6111,7 @@ impl ChatView {
             col = col.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(palette().text_dim))
                     .child(format!("没有名为 `{q}` 的 provider，以下提供包含它的模型")),
             );
         }
@@ -6080,7 +6120,7 @@ impl ChatView {
             .flex_col()
             .rounded_md()
             .border_1()
-            .border_color(rgb(BORDER_SOFT))
+            .border_color(rgb(palette().border_soft))
             .overflow_hidden();
         for (i, p) in hits.iter().take(SHOWN).enumerate() {
             let pid = p.id.clone();
@@ -6091,44 +6131,62 @@ impl ChatView {
                 .px_3()
                 .py_2()
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(BG_HOVER)))
+                .hover(|s| s.bg(rgb(palette().bg_hover)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         this.pick_provider_from_catalog(&pid, window, cx);
                     }),
                 )
-                .child(div().text_sm().text_color(rgb(TEXT)).child(p.name.clone()))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette().text))
+                        .child(p.name.clone()),
+                )
                 .child(
                     div()
                         .font_family(MONO)
                         .text_xs()
-                        .text_color(rgb(TEXT_DIM))
+                        .text_color(rgb(palette().text_dim))
                         .child(p.id.clone()),
                 )
-                .child(pill(p.kind().to_string(), BG_HOVER, TEXT_MUTED))
+                .child(pill(
+                    p.kind().to_string(),
+                    palette().bg_hover,
+                    palette().text_muted,
+                ))
                 .child(div().flex_1())
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_DIM))
+                        .text_color(rgb(palette().text_dim))
                         .child(format!("{} 个模型", p.models.len())),
                 );
             // 走原生 SDK 的 provider 用我们的兼容层调不通，先标出来
             if !p.natively_supported() {
-                row = row.child(pill("需自备网关".to_string(), DANGER_SOFT, DANGER));
+                row = row.child(pill(
+                    "需自备网关".to_string(),
+                    palette().danger_soft,
+                    palette().danger,
+                ));
             }
             if i % 2 == 1 {
-                row = row.bg(rgb(BG_TOOL));
+                row = row.bg(rgb(palette().bg_tool));
             }
             list = list.child(row);
         }
         col = col.child(list);
         if hits.len() > SHOWN {
-            col = col.child(div().text_xs().text_color(rgb(TEXT_DIM)).child(format!(
-                "还有 {} 个结果，继续输入以缩小范围",
-                hits.len() - SHOWN
-            )));
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette().text_dim))
+                    .child(format!(
+                        "还有 {} 个结果，继续输入以缩小范围",
+                        hits.len() - SHOWN
+                    )),
+            );
         }
         col.into_any_element()
     }
@@ -6183,7 +6241,7 @@ impl ChatView {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette().text_muted))
                         .child(label.to_string()),
                 )
                 .child(Input::new(&input))
@@ -6195,18 +6253,18 @@ impl ChatView {
             .gap_3()
             .rounded_lg()
             .border_1()
-            .border_color(rgb(BRAND))
-            .bg(rgb(BG_MAIN))
+            .border_color(rgb(palette().brand))
+            .bg(rgb(palette().bg_main))
             .p_4()
             .child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(palette().text))
                     .child(title),
             )
             .child(self.render_md_picker(cx))
-            .child(div().h(px(1.0)).bg(rgb(BORDER_SOFT)))
+            .child(div().h(px(1.0)).bg(rgb(palette().border_soft)))
             .child(field("名称", self.pf_name.clone()))
             .child(field(
                 "协议（openai-compat / anthropic）",
@@ -6588,7 +6646,7 @@ impl ChatView {
             .mb_2()
             .rounded_md()
             .border_1()
-            .border_color(rgb(BRAND))
+            .border_color(rgb(palette().brand))
             .p_3();
 
         let catalog_hit = self.md_catalog.as_ref().and_then(|c| c.find(provider));
@@ -6606,18 +6664,20 @@ impl ChatView {
                 })
                 .collect();
 
-            panel = panel.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
-                "models.dev 里 `{}` 有 {} 个可用模型（已加入 {} 个）",
-                p.id,
-                p.models.len(),
-                existing.len()
-            )));
+            panel = panel.child(div().text_xs().text_color(rgb(palette().text_muted)).child(
+                format!(
+                    "models.dev 里 `{}` 有 {} 个可用模型（已加入 {} 个）",
+                    p.id,
+                    p.models.len(),
+                    existing.len()
+                ),
+            ));
             panel = panel.child(Input::new(&self.md_model_q));
 
             // 同屏最多 12 条：一个 openrouter 就 421 个，铺满屏幕反而难找
             const SHOWN: usize = 12;
             if candidates.is_empty() {
-                panel = panel.child(div().text_xs().text_color(rgb(TEXT_DIM)).child(
+                panel = panel.child(div().text_xs().text_color(rgb(palette().text_dim)).child(
                     if q_lower.is_empty() {
                         "目录里的模型都加过了".to_string()
                     } else {
@@ -6630,7 +6690,7 @@ impl ChatView {
                     .flex_col()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(BORDER_SOFT))
+                    .border_color(rgb(palette().border_soft))
                     .overflow_hidden();
                 for (i, m) in candidates.iter().take(SHOWN).enumerate() {
                     let pid = for_provider.clone();
@@ -6645,7 +6705,7 @@ impl ChatView {
                         .px_3()
                         .py_1p5()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(BG_HOVER)))
+                        .hover(|s| s.bg(rgb(palette().bg_hover)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
@@ -6667,7 +6727,7 @@ impl ChatView {
                                         .child(
                                             div()
                                                 .text_sm()
-                                                .text_color(rgb(TEXT))
+                                                .text_color(rgb(palette().text))
                                                 .truncate()
                                                 .child(m.name.clone()),
                                         )
@@ -6675,7 +6735,7 @@ impl ChatView {
                                             div()
                                                 .font_family(MONO)
                                                 .text_xs()
-                                                .text_color(rgb(TEXT_DIM))
+                                                .text_color(rgb(palette().text_dim))
                                                 .truncate()
                                                 .child(m.id.clone()),
                                         ),
@@ -6683,7 +6743,7 @@ impl ChatView {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(palette().text_muted))
                                         .truncate()
                                         .child(summary),
                                 ),
@@ -6692,39 +6752,35 @@ impl ChatView {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(BRAND))
+                                .text_color(rgb(palette().brand))
                                 .flex_none()
                                 .child("添加"),
                         );
                     if i % 2 == 1 {
-                        row = row.bg(rgb(BG_TOOL));
+                        row = row.bg(rgb(palette().bg_tool));
                     }
                     rows = rows.child(row);
                 }
                 panel = panel.child(rows);
                 if candidates.len() > SHOWN {
-                    panel = panel.child(div().text_xs().text_color(rgb(TEXT_DIM)).child(format!(
-                        "还有 {} 个，输入关键词缩小范围",
-                        candidates.len() - SHOWN
-                    )));
+                    panel = panel.child(div().text_xs().text_color(rgb(palette().text_dim)).child(
+                        format!("还有 {} 个，输入关键词缩小范围", candidates.len() - SHOWN),
+                    ));
                 }
             }
-            panel = panel.child(div().h(px(1.0)).bg(rgb(BORDER_SOFT)));
+            panel = panel.child(div().h(px(1.0)).bg(rgb(palette().border_soft)));
         }
 
         // 手填入口永远在：自建网关、私有部署、刚上线的新模型
         // 都可能还没进目录
         panel
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child(if catalog_hit.is_some() {
-                        "或手动输入模型名"
-                    } else {
-                        "输入模型名（未在 models.dev 收录）"
-                    }),
-            )
+            .child(div().text_xs().text_color(rgb(palette().text_muted)).child(
+                if catalog_hit.is_some() {
+                    "或手动输入模型名"
+                } else {
+                    "输入模型名（未在 models.dev 收录）"
+                },
+            ))
             .child(
                 div()
                     .flex()
@@ -6833,7 +6889,7 @@ impl ChatView {
                         div()
                             .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child("应用"),
                     )
                     .child(div().flex_1())
@@ -6852,10 +6908,10 @@ impl ChatView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(palette().text_dim))
                     .child(format!("目录：{}", dir.display())),
             )
-            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(
+            .child(div().text_xs().text_color(rgb(palette().text_muted)).child(
                 "每个应用是一个子目录，里面放 gpui-shell.json（id / name / entry）、\
                          脚本入口，以及可选的 icon.svg（侧边栏显示的那个图标）。\
                          脚本里用 `import { ask } from \"zex.<id>\"` 调用 agent；\
@@ -6868,8 +6924,8 @@ impl ChatView {
                     div()
                         .rounded_lg()
                         .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(BG_TOOL))
+                        .border_color(rgb(palette().border))
+                        .bg(rgb(palette().bg_tool))
                         .p_4()
                         .flex()
                         .flex_col()
@@ -6877,14 +6933,14 @@ impl ChatView {
                         .child(
                             div()
                                 .text_sm()
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(palette().text_muted))
                                 .child("还没有任何应用。"),
                         )
                         .child(
                             div()
                                 .font_family(MONO)
                                 .text_xs()
-                                .text_color(rgb(TEXT_DIM))
+                                .text_color(rgb(palette().text_dim))
                                 .child(format!(
                                     "mkdir -p {}/demo && cd {} && \\\n  echo '{{\"id\":\"demo\",\"name\":\"示例\"}}' > gpui-shell.json && \\\n  touch main.js",
                                     dir.join("demo").display(),
@@ -6909,11 +6965,11 @@ impl ChatView {
                     .gap_3()
                     .rounded_lg()
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(BG_MAIN))
+                    .border_color(rgb(palette().border))
+                    .bg(rgb(palette().bg_main))
                     .p_4()
                     // 图标放在名字左边、和名字同高对齐；没有就不占位
-                    .children(app_icon(ext.icon.as_ref(), 28.0, TEXT_MUTED))
+                    .children(app_icon(ext.icon.as_ref(), 28.0, palette().text_muted))
                     .child(
                         div()
                             .flex()
@@ -6929,20 +6985,20 @@ impl ChatView {
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT))
+                                            .text_color(rgb(palette().text))
                                             .child(ext.name.clone()),
                                     )
                                     .child(pill(
                                         ext.id.clone(),
-                                        BG_HOVER,
-                                        TEXT_MUTED,
+                                        palette().bg_hover,
+                                        palette().text_muted,
                                     )),
                             )
                             .child(
                                 div()
                                     .font_family(MONO)
                                     .text_xs()
-                                    .text_color(rgb(TEXT_DIM))
+                                    .text_color(rgb(palette().text_dim))
                                     .truncate()
                                     .child(ext.dir.display().to_string()),
                             )
@@ -6956,7 +7012,7 @@ impl ChatView {
                                 // "没申请就等于用不了"。
                                 let live = div()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(palette().text_muted))
                                     .child(format!(
                                         "已生效：本地存储（全局共享）+ SQLite（每个应用一份，{}）；网络按清单白名单，需批准",
                                         zex_extension::catalog::state_dir()
@@ -6971,7 +7027,7 @@ impl ChatView {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(TEXT_DIM))
+                                                .text_color(rgb(palette().text_dim))
                                                 .child("未申请任何能力"),
                                         )
                                         .child(live)
@@ -6996,26 +7052,26 @@ impl ChatView {
                                             div()
                                                 .text_xs()
                                                 .text_color(rgb(if broad.is_empty() {
-                                                    TEXT_MUTED
+                                                    palette().text_muted
                                                 } else {
-                                                    DANGER
+                                                    palette().danger
                                                 }))
                                                 .child(format!("申请：{}", req.summary())),
                                         );
                                     if !broad.is_empty() {
                                         line = line.child(pill(
                                             format!("宽授权：{}", broad.join("、")),
-                                            DANGER_SOFT,
-                                            DANGER,
+                                            palette().danger_soft,
+                                            palette().danger,
                                         ));
                                     }
                                     line.child(
                                         div()
                                             .text_xs()
                                             .text_color(rgb(match &net_state {
-                                                Some(list) if !list.is_empty() => OK,
-                                                Some(_) => DANGER,
-                                                None => TEXT_DIM,
+                                                Some(list) if !list.is_empty() => palette().ok,
+                                                Some(_) => palette().danger,
+                                                None => palette().text_dim,
                                             }))
                                             .child(match &net_state {
                                                 Some(list) if !list.is_empty() => format!(
@@ -7049,8 +7105,8 @@ impl ChatView {
                                 .py_1()
                                 .rounded(px(5.0))
                                 .cursor_pointer()
-                                .text_color(rgb(if approved { OK } else { DANGER }))
-                                .hover(|st| st.bg(rgb(BG_HOVER)))
+                                .text_color(rgb(if approved { palette().ok } else { palette().danger }))
+                                .hover(|st| st.bg(rgb(palette().bg_hover)))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _: &MouseDownEvent, w, cx| {
@@ -7081,8 +7137,8 @@ impl ChatView {
                                 .py_1()
                                 .rounded(px(5.0))
                                 .cursor_pointer()
-                                .text_color(rgb(if approved { OK } else { DANGER }))
-                                .hover(|st| st.bg(rgb(BG_HOVER)))
+                                .text_color(rgb(if approved { palette().ok } else { palette().danger }))
+                                .hover(|st| st.bg(rgb(palette().bg_hover)))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _: &MouseDownEvent, w, cx| {
@@ -7105,8 +7161,8 @@ impl ChatView {
                             .py_1()
                             .rounded(px(5.0))
                             .cursor_pointer()
-                            .text_color(rgb(if pinned { OK } else { TEXT_DIM }))
-                            .hover(|st| st.bg(rgb(BG_HOVER)).text_color(rgb(BRAND)))
+                            .text_color(rgb(if pinned { palette().ok } else { palette().text_dim }))
+                            .hover(|st| st.bg(rgb(palette().bg_hover)).text_color(rgb(palette().brand)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
@@ -7145,13 +7201,13 @@ impl ChatView {
                 div()
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(palette().text))
                     .child("技能"),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(palette().text_dim))
                     .child(format!("技能目录：{}", dir.display())),
             );
 
@@ -7164,20 +7220,20 @@ impl ChatView {
                     .gap_2()
                     .rounded_lg()
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(BG_TOOL))
+                    .border_color(rgb(palette().border))
+                    .bg(rgb(palette().bg_tool))
                     .p_4()
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child("还没有技能。"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .line_height(px(20.0))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().text_muted))
                             .child(
                                 "一个技能是一个目录：在技能目录里建 <名字>/skill.md 就会被加载，\
                                  目录名就是技能名，附件放在同一个目录里。格式见下：",
@@ -7193,7 +7249,7 @@ impl ChatView {
                         )
                         .text_size(px(12.5))
                         .line_height(px(19.0))
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(palette().text))
                         .style(md_style_flat(1.0)),
                     ),
             );
@@ -7205,8 +7261,8 @@ impl ChatView {
                     .gap_1()
                     .rounded_lg()
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(BG_MAIN))
+                    .border_color(rgb(palette().border))
+                    .bg(rgb(palette().bg_main))
                     .p_4()
                     .child(
                         div()
@@ -7218,27 +7274,27 @@ impl ChatView {
                                     .font_family(MONO)
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(palette().text))
                                     .child(sk.name.clone()),
                             )
                             .child(div().flex_1())
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_DIM))
+                                    .text_color(rgb(palette().text_dim))
                                     .child(format!("{} 字", sk.body.chars().count())),
                             ),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().text_muted))
                             .child(sk.description.clone()),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_DIM))
+                            .text_color(rgb(palette().text_dim))
                             .child(sk.path.display().to_string()),
                     );
                 // 正文展开看
@@ -7248,7 +7304,7 @@ impl ChatView {
                 card = card.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(BRAND))
+                        .text_color(rgb(palette().brand))
                         .cursor_pointer()
                         .hover(|s| s.underline())
                         .on_mouse_down(
@@ -7269,7 +7325,7 @@ impl ChatView {
                             .mt_2()
                             .text_xs()
                             .line_height(px(20.0))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child(sk.body.clone()),
                     );
                 }
@@ -7296,7 +7352,7 @@ impl ChatView {
                         div()
                             .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child("MCP 服务"),
                     )
                     .child(div().flex_1())
@@ -7314,7 +7370,7 @@ impl ChatView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(palette().text_dim))
                     .child("在 config.json 的 mcp_servers 里声明；每个服务是独立子进程"),
             );
 
@@ -7327,20 +7383,20 @@ impl ChatView {
                         .gap_2()
                         .rounded_lg()
                         .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(BG_TOOL))
+                        .border_color(rgb(palette().border))
+                        .bg(rgb(palette().bg_tool))
                         .p_4()
                         .child(
                             div()
                                 .text_sm()
-                                .text_color(rgb(TEXT))
+                                .text_color(rgb(palette().text))
                                 .child("还没有配置 MCP 服务。"),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .line_height(px(20.0))
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(palette().text_muted))
                                 .child("在 ~/.zex/config.json 里加一段，重启后生效："),
                         )
                         .child(
@@ -7353,7 +7409,7 @@ impl ChatView {
                             )
                             .text_size(px(12.5))
                             .line_height(px(19.0))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .style(md_style_flat(1.0)),
                         ),
                 );
@@ -7361,9 +7417,9 @@ impl ChatView {
             for (name, cfg) in &self.config.mcp_servers {
                 let st = self.mcp_status.iter().find(|s| &s.name == name);
                 let (dot, label, bg) = match st {
-                    Some(s) if s.ok => (OK, s.detail.clone(), OK_SOFT),
-                    Some(s) => (DANGER, s.detail.clone(), DANGER_SOFT),
-                    None => (TEXT_DIM, "未连接".to_string(), BG_HOVER),
+                    Some(s) if s.ok => (palette().ok, s.detail.clone(), palette().ok_soft),
+                    Some(s) => (palette().danger, s.detail.clone(), palette().danger_soft),
+                    None => (palette().text_dim, "未连接".to_string(), palette().bg_hover),
                 };
                 col = col.child(
                     div()
@@ -7372,8 +7428,8 @@ impl ChatView {
                         .gap_1()
                         .rounded_lg()
                         .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(BG_MAIN))
+                        .border_color(rgb(palette().border))
+                        .bg(rgb(palette().bg_main))
                         .p_4()
                         .child(
                             div()
@@ -7385,7 +7441,7 @@ impl ChatView {
                                     div()
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT))
+                                        .text_color(rgb(palette().text))
                                         .child(name.clone()),
                                 )
                                 .child(pill(label, bg, dot)),
@@ -7394,7 +7450,7 @@ impl ChatView {
                             div()
                                 .font_family(MONO)
                                 .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(palette().text_muted))
                                 .child(format!("{} {}", cfg.command, cfg.args.join(" "))),
                         ),
                 );
@@ -7437,7 +7493,7 @@ impl ChatView {
             div()
                 .text_lg()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT))
+                .text_color(rgb(palette().text))
                 .child("关于"),
         );
         for (k, v) in rows {
@@ -7450,10 +7506,10 @@ impl ChatView {
                         div()
                             .w(px(90.0))
                             .text_xs()
-                            .text_color(rgb(TEXT_DIM))
+                            .text_color(rgb(palette().text_dim))
                             .child(k),
                     )
-                    .child(div().text_xs().text_color(rgb(TEXT)).child(v)),
+                    .child(div().text_xs().text_color(rgb(palette().text)).child(v)),
             );
         }
         col.into_any_element()
@@ -7475,7 +7531,7 @@ impl ChatView {
             .pt_2()
             .pb_2()
             .border_t_1()
-            .border_color(rgb(BORDER_SOFT));
+            .border_color(rgb(palette().border_soft));
 
         // 入口行：去扩展设置页
         col = col.child(
@@ -7488,18 +7544,18 @@ impl ChatView {
                 .gap_2()
                 .px_3()
                 .text_sm()
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(palette().text_muted))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(BG_HOVER)))
+                .hover(|s| s.bg(rgb(palette().bg_hover)))
                 .child(
                     Icon::new(IconName::Blocks)
                         .text_size(px(14.0))
-                        .text_color(rgb(TEXT_DIM)),
+                        .text_color(rgb(palette().text_dim)),
                 )
                 .child("应用")
                 .child(div().flex_1())
                 // 已固定几个，就在右边标几个：一眼看出还有没有空位
-                .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(
+                .child(div().text_xs().text_color(rgb(palette().text_dim)).child(
                     match self.config.pinned_extensions.len() {
                         0 => String::new(),
                         n => format!("{n} 个"),
@@ -7534,18 +7590,26 @@ impl ChatView {
                 .px_3()
                 .text_sm()
                 .cursor_pointer()
-                .text_color(rgb(if open { TEXT } else { TEXT_MUTED }));
+                .text_color(rgb(if open {
+                    palette().text
+                } else {
+                    palette().text_muted
+                }));
             // 已经开着的那一页给个底色，和会话列表的选中态一致
             if open {
-                row = row.bg(rgb(BG_HOVER));
+                row = row.bg(rgb(palette().bg_hover));
             }
             col = col.child(
-                row.hover(|s| s.bg(rgb(BG_HOVER)))
+                row.hover(|s| s.bg(rgb(palette().bg_hover)))
                     .child(
                         match app_icon(
                             ext.icon.as_ref(),
                             14.0,
-                            if open { BRAND } else { TEXT_MUTED },
+                            if open {
+                                palette().brand
+                            } else {
+                                palette().text_muted
+                            },
                         ) {
                             // 有 icon.svg 就画它；没有就退回原作那个小圆点，
                             // 让老应用（和手写的半成品）看起来不像是坏了
@@ -7554,7 +7618,11 @@ impl ChatView {
                                 .size(px(6.0))
                                 .rounded_full()
                                 .flex_none()
-                                .bg(rgb(if open { BRAND } else { TEXT_DIM }))
+                                .bg(rgb(if open {
+                                    palette().brand
+                                } else {
+                                    palette().text_dim
+                                }))
                                 .into_any_element(),
                         },
                     )
@@ -7602,7 +7670,7 @@ impl ChatView {
             if active {
                 // 选中态 = 浅底 + 左侧一条 3px 品牌色。
                 // 只靠底色的话，在浅灰侧栏上几乎看不出选中的是哪一行
-                row = row.bg(rgb(BG_HOVER)).child(
+                row = row.bg(rgb(palette().bg_hover)).child(
                     div()
                         .absolute()
                         .left_0()
@@ -7610,7 +7678,7 @@ impl ChatView {
                         .bottom(px(7.0))
                         .w(px(3.0))
                         .rounded_full()
-                        .bg(rgb(BRAND)),
+                        .bg(rgb(palette().brand)),
                 );
             }
 
@@ -7627,7 +7695,11 @@ impl ChatView {
                         cx.listener(|this, _: &ClickEvent, _w, cx| this.commit_rename(cx)),
                     ));
             } else {
-                let color = if active { TEXT } else { TEXT_MUTED };
+                let color = if active {
+                    palette().text
+                } else {
+                    palette().text_muted
+                };
 
                 // 正在跑任务的会话打个点。内核支持并行，切走之后用户
                 // 就看不见那边了 —— 没有这个标记，等于把并行任务忘了
@@ -7638,7 +7710,7 @@ impl ChatView {
                             .h(px(6.0))
                             .rounded_full()
                             .flex_shrink_0()
-                            .bg(rgb(BRAND)),
+                            .bg(rgb(palette().brand)),
                     );
                 }
 
@@ -7694,9 +7766,9 @@ impl ChatView {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG_SIDEBAR))
+            .bg(rgb(palette().bg_sidebar))
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(palette().border))
             // 品牌挪到标题栏了，这里直接从"新建会话"开始
             .child(
                 div().px_3().pt_2().pb_3().child(
@@ -7705,14 +7777,14 @@ impl ChatView {
                         .h(px(38.0))
                         .rounded(px(8.0))
                         .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(BG_MAIN))
+                        .border_color(rgb(palette().border))
+                        .bg(rgb(palette().bg_main))
                         .flex()
                         .items_center()
                         .justify_center()
                         .gap_2()
                         .text_sm()
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(palette().text))
                         // 「＋ 新建会话」下面补一个回工作台的入口：
                         // 顶栏删掉之后，看进度/进度的首页就没地方进了
                         .child(div().text_base().child("＋"))
@@ -7747,9 +7819,9 @@ impl ChatView {
                         .gap_2()
                         .px_3()
                         .text_sm()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette().text_muted))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(BG_HOVER)))
+                        .hover(|s| s.bg(rgb(palette().bg_hover)))
                         .child(
                             Icon::default()
                                 .path("icons/layout-dashboard.svg")
@@ -7779,15 +7851,15 @@ impl ChatView {
                     .px_4()
                     .py_3()
                     .border_t_1()
-                    .border_color(rgb(BORDER_SOFT))
+                    .border_color(rgb(palette().border_soft))
                     .child(
                         div()
                             .cursor_pointer()
-                            .hover(|s| s.text_color(rgb(TEXT)))
+                            .hover(|s| s.text_color(rgb(palette().text)))
                             .text_color(rgb(if self.settings.is_some() {
-                                TEXT
+                                palette().text
                             } else {
-                                TEXT_MUTED
+                                palette().text_muted
                             }))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -7808,8 +7880,8 @@ impl ChatView {
                     .child(
                         div()
                             .cursor_pointer()
-                            .hover(|s| s.text_color(rgb(TEXT)))
-                            .text_color(rgb(TEXT_MUTED))
+                            .hover(|s| s.text_color(rgb(palette().text)))
+                            .text_color(rgb(palette().text_muted))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _: &MouseDownEvent, _w, cx| {
@@ -7861,27 +7933,30 @@ impl ChatView {
                     .p_3()
                     .rounded(px(10.0))
                     .border_1()
-                    .border_color(rgb(BORDER_SOFT))
-                    .bg(rgb(BG_MAIN))
+                    .border_color(rgb(palette().border_soft))
+                    .bg(rgb(palette().bg_main))
                     .flex()
                     .flex_col()
                     .gap_1()
                     .cursor_pointer()
-                    .hover(|d| d.border_color(rgb(BORDER)).bg(rgb(BG_RESULT)))
+                    .hover(|d| {
+                        d.border_color(rgb(palette().border))
+                            .bg(rgb(palette().bg_result))
+                    })
                     // 悬停/点击都只改边框底色，不加位移：卡片在网格里，
                     // 一移位整行都跟着抖
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child(*title),
                     )
                     .child(
                         div()
                             .text_xs()
                             .line_height(px(18.0))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().text_muted))
                             .child(prompt_owned),
                     )
                     .on_mouse_down(
@@ -7919,24 +7994,27 @@ impl ChatView {
                         div()
                             .size(px(40.0))
                             .rounded(px(12.0))
-                            .bg(rgb(BRAND))
+                            .bg(rgb(palette().brand))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_lg()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(BG_MAIN))
+                            // 品牌底上的前景是 `on_brand`，不是"主背景色"。
+                            // 浅色主题下两者都是白，看不出差别；深色主题下
+                            // bg_main 变黑，这个 Z 就没了
+                            .text_color(rgb(palette().on_brand))
                             .child("Z"),
                     )
                     .child(
                         div()
                             .text_size(px(21.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child("今天想做点什么？"),
                     )
                     .child(
-                        div().text_sm().text_color(rgb(TEXT_MUTED)).child(
+                        div().text_sm().text_color(rgb(palette().text_muted)).child(
                             "能读文件、跑命令、查资料，也能把活拆开交给几个智能体并行去做。",
                         ),
                     ),
@@ -7959,10 +8037,10 @@ impl ChatView {
                     .py_1()
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(BG_TOOL))
+                    .border_color(rgb(palette().border))
+                    .bg(rgb(palette().bg_tool))
                     .child(div().text_xs().child(if is_img { "🖼" } else { "📄" }))
-                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(
+                    .child(div().text_xs().text_color(rgb(palette().text_muted)).child(
                         if a.name.chars().count() > 24 {
                             let n: String = a.name.chars().take(24).collect();
                             format!("{n}…")
@@ -7989,7 +8067,11 @@ impl ChatView {
             .read(cx)
             .focus_handle(cx)
             .contains_focused(window, cx);
-        let border = if focused { BRAND } else { BORDER };
+        let border = if focused {
+            palette().brand
+        } else {
+            palette().border
+        };
 
         // 聚焦时在边框外面再加一圈淡蓝光晕。
         //
@@ -7998,7 +8080,7 @@ impl ChatView {
         // 眼睛对"一整圈渲染"比对一个像素线的色差敏感得多。
         let focus_glow = focused.then(|| {
             vec![
-                gpui::BoxShadow::new(px(0.0), px(0.0), rgb(BRAND).into())
+                gpui::BoxShadow::new(px(0.0), px(0.0), rgb(palette().brand).into())
                     .blur_radius(px(8.0))
                     .spread_radius(px(2.0)),
             ]
@@ -8057,7 +8139,7 @@ impl ChatView {
         let queued_badge = (waiting > 0).then(|| {
             div()
                 .text_xs()
-                .text_color(rgb(TEXT_DIM))
+                .text_color(rgb(palette().text_dim))
                 .child(format!("排队 {waiting}"))
                 .into_any_element()
         });
@@ -8068,7 +8150,7 @@ impl ChatView {
                 .w(px(180.0))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(BRAND))
+                .border_color(rgb(palette().brand))
                 .px_2()
                 .py_1()
                 .child(Input::new(&self.model_input))
@@ -8182,7 +8264,7 @@ impl ChatView {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(TEXT_DIM))
+                                                .text_color(rgb(palette().text_dim))
                                                 .child(t.description()),
                                         ),
                                 );
@@ -8190,7 +8272,7 @@ impl ChatView {
                                     row = row.child(
                                         Icon::new(IconName::Check)
                                             .text_size(px(14.0))
-                                            .text_color(rgb(TEXT_MUTED)),
+                                            .text_color(rgb(palette().text_muted)),
                                     );
                                 }
                                 row
@@ -8234,7 +8316,7 @@ impl ChatView {
                                         Icon::default()
                                             .path(mode_icon_path(m))
                                             .text_size(px(18.0))
-                                            .text_color(rgb(TEXT_MUTED)),
+                                            .text_color(rgb(palette().text_muted)),
                                     )
                                     .child(
                                         div()
@@ -8246,7 +8328,7 @@ impl ChatView {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(rgb(TEXT_DIM))
+                                                    .text_color(rgb(palette().text_dim))
                                                     .child(m.description()),
                                             ),
                                     );
@@ -8254,7 +8336,7 @@ impl ChatView {
                                     row = row.child(
                                         Icon::new(IconName::Check)
                                             .text_size(px(14.0))
-                                            .text_color(rgb(TEXT_MUTED)),
+                                            .text_color(rgb(palette().text_muted)),
                                     );
                                 }
                                 row
@@ -8317,10 +8399,10 @@ impl ChatView {
                                 menu = menu.item(
                                     PopupMenuItem::element(move |_w, _c| {
                                         let (dot, dot_bg) = match status.as_str() {
-                                            "执行中" => (BRAND, BRAND_SOFT),
-                                            "已完成" => (OK, OK_SOFT),
-                                            "失败" => (DANGER, DANGER_SOFT),
-                                            _ => (TEXT_DIM, BG_HOVER),
+                                            "执行中" => (palette().brand, palette().brand_soft),
+                                            "已完成" => (palette().ok, palette().ok_soft),
+                                            "失败" => (palette().danger, palette().danger_soft),
+                                            _ => (palette().text_dim, palette().bg_hover),
                                         };
                                         div()
                                             .flex()
@@ -8348,7 +8430,7 @@ impl ChatView {
                                                     .flex_1()
                                                     .min_w(px(0.0))
                                                     .text_xs()
-                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .text_color(rgb(palette().text_muted))
                                                     .child(desc.clone()),
                                             )
                                     })
@@ -8412,7 +8494,7 @@ impl ChatView {
             .rounded(px(14.0))
             .border_1()
             .border_color(rgb(border))
-            .bg(rgb(BG_INPUT));
+            .bg(rgb(palette().bg_input));
         // 光晕带一点透明度：纯色外扩会像一块蓝色玻璃罩，压过框里的字
         if let Some(mut glow) = focus_glow {
             for s in glow.iter_mut() {
@@ -8485,7 +8567,7 @@ impl ChatView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_DIM))
+                            .text_color(rgb(palette().text_dim))
                             .child("Enter 发送 · Shift+Enter 换行 · @ 引文件 · / 命令"),
                     )
                     .child({
@@ -8507,9 +8589,9 @@ impl ChatView {
                         div()
                             .text_xs()
                             .text_color(if typed > 2000 {
-                                rgb(DANGER)
+                                rgb(palette().danger)
                             } else {
-                                rgb(TEXT_DIM)
+                                rgb(palette().text_dim)
                             })
                             .child(label)
                     }),
@@ -8661,7 +8743,11 @@ impl ChatView {
                                                 div()
                                                     .h(px(if hovered { 4.0 } else { 2.0 }))
                                                     .rounded_full()
-                                                    .bg(rgb(if hovered { BRAND } else { 0xD5D5D1 }))
+                                                    .bg(rgb(if hovered {
+                                                        palette().brand
+                                                    } else {
+                                                        0xD5D5D1
+                                                    }))
                                                     .with_animation(
                                                         id,
                                                         gpui_kit::Animation::new(
@@ -8696,14 +8782,14 @@ impl ChatView {
                                                 .ml(px(25.0))
                                                 .max_w(px(260.0))
                                                 .rounded(px(8.0))
-                                                .bg(rgb(BG_MAIN))
+                                                .bg(rgb(palette().bg_main))
                                                 .border_1()
-                                                .border_color(rgb(BORDER))
+                                                .border_color(rgb(palette().border))
                                                 .shadow_lg()
                                                 .px_3()
                                                 .py_2()
                                                 .text_sm()
-                                                .text_color(rgb(TEXT))
+                                                .text_color(rgb(palette().text))
                                                 .child(preview.clone())
                                         }
                                     }),
@@ -8731,8 +8817,8 @@ impl ChatView {
             .max_w(px(320.0));
         for t in &self.toasts {
             let accent = match t.kind {
-                ToastKind::Done => OK,
-                ToastKind::Error => DANGER,
+                ToastKind::Done => palette().ok,
+                ToastKind::Error => palette().danger,
             };
             let mut card = div()
                 .px_3()
@@ -8740,10 +8826,10 @@ impl ChatView {
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(rgb(accent))
-                .bg(rgb(BG_MAIN))
+                .bg(rgb(palette().bg_main))
                 .shadow_lg()
                 .text_sm()
-                .text_color(rgb(TEXT))
+                .text_color(rgb(palette().text))
                 .child(t.text.clone());
             if let Some(sid) = &t.session {
                 let sid = sid.clone();
@@ -8795,7 +8881,7 @@ impl ChatView {
             actions.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().text_muted))
                     .child(format!("还有 {queued} 个排队")),
             )
         };
@@ -8806,9 +8892,9 @@ impl ChatView {
             .gap_3()
             .p_4()
             .rounded_lg()
-            .bg(rgb(BRAND_SOFT))
+            .bg(rgb(palette().brand_soft))
             .border_1()
-            .border_color(rgb(BRAND_BORDER))
+            .border_color(rgb(palette().brand_border))
             .child(
                 div()
                     .flex()
@@ -8819,18 +8905,18 @@ impl ChatView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_lg().text_color(rgb(BRAND)).child("⚠"))
+                            .child(div().text_lg().text_color(rgb(palette().brand)).child("⚠"))
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(palette().text))
                                     .child("需要确认"),
                             )
                             .child(pill(
                                 format!("{} {}", req.risk.label(), "").trim().to_string(),
-                                BRAND_SOFT,
-                                BRAND,
+                                palette().brand_soft,
+                                palette().brand,
                             )),
                     )
                     .child(actions),
@@ -8838,7 +8924,7 @@ impl ChatView {
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().text_muted))
                     .child(req.summary.clone()),
             )
             // 模型自述这条命令要干什么。
@@ -8853,10 +8939,10 @@ impl ChatView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_DIM))
+                            .text_color(rgb(palette().text_dim))
                             .child("模型说它要做什么"),
                     )
-                    .child(div().text_sm().text_color(rgb(TEXT)).child(d))
+                    .child(div().text_sm().text_color(rgb(palette().text)).child(d))
             }))
             .child(match preview_for(&req.tool, &req.arguments) {
                 // shell 的命令直接给命令本身：审批时用户要看的是它，
@@ -8864,19 +8950,19 @@ impl ChatView {
                 Some(ToolPreview::Command { text, .. }) => div()
                     .p_3()
                     .rounded(px(8.0))
-                    .bg(rgb(BG_TOOL))
+                    .bg(rgb(palette().bg_tool))
                     .text_sm()
                     .font_family(MONO)
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(palette().text))
                     .child(text)
                     .into_any_element(),
                 _ => div()
                     .p_3()
                     .rounded(px(8.0))
-                    .bg(rgb(BG_TOOL))
+                    .bg(rgb(palette().bg_tool))
                     .text_sm()
                     .font_family(MONO)
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(palette().text))
                     .child(compact_args(&req.arguments))
                     .into_any_element(),
             })
@@ -8900,7 +8986,7 @@ impl Render for ChatView {
         .with_row_style(gpui_kit::StyleRefinement::default().pb(px(6.0)))
         .flex_1()
         .min_h(px(0.0))
-        .bg(rgb(BG_MAIN));
+        .bg(rgb(palette().bg_main));
 
         // 左侧定位刻度 + 消息流。
         //
@@ -9020,8 +9106,8 @@ impl Render for ChatView {
             )
             .flex()
             .flex_col()
-            .bg(rgb(BG_MAIN))
-            .text_color(rgb(TEXT))
+            .bg(rgb(palette().bg_main))
+            .text_color(rgb(palette().text))
             .child(self.render_titlebar(window, cx))
             .child({
                 let mut main = div().flex_1().min_w(px(0.0)).h_full().flex().flex_col();
