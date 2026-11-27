@@ -7944,6 +7944,19 @@ impl ChatView {
             .contains_focused(window, cx);
         let border = if focused { BRAND } else { BORDER };
 
+        // 聚焦时在边框外面再加一圈淡蓝光晕。
+        //
+        // 只把边框换成品牌色，在浅色界面里几乎看不出来：1px 的颜色变化
+        // 太轻，用户还是会误以为焦点在别处。光晕是从元素边界往外扩散的，
+        // 眼睛对"一整圈渲染"比对一个像素线的色差敏感得多。
+        let focus_glow = focused.then(|| {
+            vec![
+                gpui::BoxShadow::new(px(0.0), px(0.0), rgb(BRAND).into())
+                    .blur_radius(px(8.0))
+                    .spread_radius(px(2.0)),
+            ]
+        });
+
         let mut composer = div().flex().flex_col().gap_2();
 
         // 弹出菜单（命令 / 文件 / 历史共用一个渲染）
@@ -8347,14 +8360,23 @@ impl ChatView {
             }))
             .into_any_element();
 
+        let mut shell = div()
+            .relative()
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(BG_INPUT));
+        // 光晕带一点透明度：纯色外扩会像一块蓝色玻璃罩，压过框里的字
+        if let Some(mut glow) = focus_glow {
+            for s in glow.iter_mut() {
+                s.color = s.color.alpha(0.18);
+            }
+            shell = shell.shadow(glow);
+        }
+
         composer
             .child(
-                div()
-                    .relative()
-                    .rounded(px(16.0))
-                    .border_1()
-                    .border_color(rgb(border))
-                    .bg(rgb(BG_INPUT))
+                shell
                     // 底部给按钮留出空间，文字不会钻到按钮底下
                     .pb(px(44.0))
                     .child(
