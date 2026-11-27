@@ -1148,7 +1148,24 @@ impl ChatView {
                         .items_center()
                         .gap_2()
                         .child(div().text_lg().text_color(rgb(TEXT_DIM)).child("思考中"))
-                        .child(div().size(px(6.0)).rounded_full().bg(rgb(BRAND))),
+                        // 静态圆点一眼就被当成装饰；让它呼吸起来，
+                        // 才看得出"这东西还活着"
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(rgb(BRAND))
+                                .with_animation(
+                                    "thinking-dot",
+                                    gpui_kit::Animation::new(std::time::Duration::from_millis(
+                                        1200,
+                                    ))
+                                    .repeat()
+                                    .with_max_fps(30.0)
+                                    .with_easing(|t: f32| (t * std::f32::consts::PI).sin()),
+                                    |el, t| el.opacity(0.25 + 0.75 * t),
+                                ),
+                        ),
                 )
                 .into_any_element();
         }
@@ -1160,6 +1177,25 @@ impl ChatView {
             .flex_col()
             .gap_2()
             .child(content)
+            // 正文末尾一个跳动的小方块：文字正在一个词一个词地长出来，
+            // 没有这个标记，用户分不清"它还在写"和"它写完了在等我"
+            .child(
+                div()
+                    .w(px(7.0))
+                    .h(px(15.0))
+                    .rounded(px(2.0))
+                    .bg(rgb(BRAND))
+                    .with_animation(
+                        "stream-caret",
+                        gpui_kit::Animation::new(std::time::Duration::from_millis(900))
+                            .repeat()
+                            // 硬切换而不是渐变：光标就是该跳，渐隐渐显
+                            // 看着像在喘气，反而分散注意力
+                            .with_easing(|t: f32| if t < 0.5 { 1.0 } else { 0.0 })
+                            .with_max_fps(10.0),
+                        |el, t| el.opacity(0.1 + 0.9 * t),
+                    ),
+            )
             .into_any_element()
     }
 
