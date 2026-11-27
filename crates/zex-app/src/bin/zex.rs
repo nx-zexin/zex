@@ -2852,6 +2852,20 @@ impl ChatView {
 
 // ─── 渲染辅助 ───
 
+/// 侧栏的分区标题（"工作空间""最近会话"）。
+///
+/// 11px / 600 / 灰，不参与 hover：它的作用是分段，不是可点的东西。
+fn section_label(text: &str) -> impl IntoElement {
+    div()
+        .px_3()
+        .pt_3()
+        .pb_1()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(TEXT_DIM))
+        .child(text.to_string())
+}
+
 /// 一块小标签。
 ///
 /// 主信息流已经不用它了（"谁在说话"改由气泡和位置表达），只有子智能体
@@ -7523,7 +7537,18 @@ impl ChatView {
                 .group(group.clone());
 
             if active {
-                row = row.bg(rgb(BG_HOVER));
+                // 选中态 = 浅底 + 左侧一条 3px 品牌色。
+                // 只靠底色的话，在浅灰侧栏上几乎看不出选中的是哪一行
+                row = row.bg(rgb(BG_HOVER)).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(7.0))
+                        .bottom(px(7.0))
+                        .w(px(3.0))
+                        .rounded_full()
+                        .bg(rgb(BRAND)),
+                );
             }
 
             if is_renaming {
@@ -7628,7 +7653,7 @@ impl ChatView {
                         // 「＋ 新建会话」下面补一个回工作台的入口：
                         // 顶栏删掉之后，看进度/进度的首页就没地方进了
                         .child(div().text_base().child("＋"))
-                        .child("新建会话")
+                        .child("新建任务")
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
@@ -7646,9 +7671,10 @@ impl ChatView {
                         ),
                 ),
             )
+            .child(section_label("工作空间"))
             // 工作台入口：顶栏去掉之后，首页没有别的路可走了
             .child(
-                div().px_3().pb_2().child(
+                div().px_3().pb_1().child(
                     div()
                         .w_full()
                         .h(px(34.0))
@@ -7677,6 +7703,7 @@ impl ChatView {
                         ),
                 ),
             )
+            .child(section_label("最近会话"))
             .child(div().flex_1().min_h(px(0.0)).child(list))
             // 扩展入口 + 已固定的扩展
             .child(self.render_sidebar_extensions(cx))
