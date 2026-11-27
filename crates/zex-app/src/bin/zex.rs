@@ -47,41 +47,56 @@ mod keys {
 }
 use keys::{HistorySearch, InterruptTask};
 
-// ─── 配色（浅色主题）───
-// 取自设计稿：近白背景、极浅灰面板、橙色作为唯一强调色。
-const BG_SIDEBAR: u32 = 0xF8F8F6;
+// ─── 设计 Token（浅色主题）───
+//
+// 全部颜色从这里出，渲染处只写语义名（`rgb(TEXT)`），不写字面量 ——
+// 换一套配色只需要改这个区块，不必在两千行渲染代码里逐个搜十六进制。
+//
+// 一套中性灰（#F8F9FA / #F5F6F7 / #E8EAED）+ 一个品牌蓝，是这个调子的
+// 全部内容。强调色只有一处来源，其余靠深浅分层。
+const BG_SIDEBAR: u32 = 0xF8F9FA;
 const BG_MAIN: u32 = 0xFFFFFF;
-const BG_HOVER: u32 = 0xEFEFEC;
-const BG_TOOL: u32 = 0xF5F5F3;
-const BG_RESULT: u32 = 0xFAFAF8;
+const BG_HOVER: u32 = 0xF1F3F4;
+const BG_TOOL: u32 = 0xF5F6F7;
+const BG_RESULT: u32 = 0xFAFBFC;
 const BG_INPUT: u32 = 0xFFFFFF;
-const BORDER: u32 = 0xE5E5E2;
-const BORDER_SOFT: u32 = 0xEDEDEA;
+const BORDER: u32 = 0xE8EAED;
+const BORDER_SOFT: u32 = 0xF1F3F4;
+const TEXT: u32 = 0x202124;
+const TEXT_MUTED: u32 = 0x737B86;
+const TEXT_DIM: u32 = 0x9AA0A6;
+/// 品牌主色。
+///
+/// 从橙换成蓝：橙色在浅灰底上是暖色高亮，读久了显躁；而且它和"警告"
+/// （#D97706）太接近，一个表示"这是主操作"、一个表示"这里要小心"，
+/// 撞在一起就分不清了。
+const BRAND: u32 = 0x2563EB;
+const BRAND_SOFT: u32 = 0xEFF6FF;
+const BRAND_BORDER: u32 = 0xBFDBFE;
+const OK: u32 = 0x16A34A;
+const OK_SOFT: u32 = 0xDCFCE7;
+const DANGER: u32 = 0xDC2626;
+const DANGER_SOFT: u32 = 0xFEE2E2;
+const MONO: &str = "JetBrains Mono";
+
 /// 消息正文字号与行高。
 ///
-/// 界面里读得最多的字就是它，所以比全局正文小半档、行距放大一档：
+/// 界面里读得最多的字就是它。行高按 1.65 倍取（14 × 1.65 ≈ 23）：
 /// 长段落（模型回复动辄两三屏）靠行距分隔比靠字号堆砌舒服得多。
-const MSG_FONT: f32 = 14.5;
-const MSG_LINE: f32 = 24.0;
+const MSG_FONT: f32 = 14.0;
+const MSG_LINE: f32 = 23.0;
 /// 用户自己敲的那句话，比模型回复略大一点，便于回看时定位。
-const USER_FONT: f32 = 15.0;
+const USER_FONT: f32 = 14.5;
+
+/// 信息流主内容的最大宽度。
+///
+/// 再宽，长段落一眼扫不完，视线要在两端来回跑。
+const CONTENT_MAX_W: f32 = 960.0;
 
 /// 右侧面板默认宽度，以及拖拽的上下限。
 const DEFAULT_PANEL_WIDTH: f32 = 420.0;
 const MIN_PANEL_WIDTH: f32 = 320.0;
 const MAX_PANEL_WIDTH: f32 = 900.0;
-const TEXT: u32 = 0x1A1A1A;
-const TEXT_MUTED: u32 = 0x8C8C88;
-const TEXT_DIM: u32 = 0xA8A8A4;
-const BRAND: u32 = 0xF59E0B;
-const BRAND_SOFT: u32 = 0xFEF3E2;
-const BRAND_BORDER: u32 = 0xF5C97A;
-const OK: u32 = 0x22C55E;
-const OK_SOFT: u32 = 0xDCFCE7;
-const DANGER: u32 = 0xE5534B;
-const DANGER_SOFT: u32 = 0xFDECEA;
-const MONO: &str = "JetBrains Mono";
-
 /// 组里的一步：一次调用 + 它的结果。
 #[derive(Clone)]
 struct ToolStep {
@@ -8659,11 +8674,12 @@ impl Render for ChatView {
         // 而且悬停预览往外一溢出就盖住会话列表。居中之后左边有留白，
         // 预览往哪边展开都不挡东西。
         //
-        // 1100 是正文的阅读上限：再宽，长段落一眼扫不完，视线要来回跑。
+        // `CONTENT_MAX_W` 是正文的阅读上限：再宽，长段落一眼扫不完，
+        // 视线要在两端来回跑
         let feed_row = div().flex_1().min_h(px(0.0)).flex().justify_center().child(
             div()
                 .w_full()
-                .max_w(px(1100.0))
+                .max_w(px(CONTENT_MAX_W))
                 .flex()
                 .child(self.render_nav_rail(cx))
                 .child(feed),
