@@ -3336,13 +3336,15 @@ impl ChatView {
                     .justify_end()
                     .child(
                         div()
-                            .max_w(px(620.0))
-                            .rounded(px(14.0))
-                            // 右下角收一点，做出"从用户那边发出来"的方向感
-                            .rounded_br(px(4.0))
-                            .bg(rgb(BRAND_SOFT))
-                            .border_1()
-                            .border_color(rgb(BRAND_BORDER))
+                            .max_w(px(560.0))
+                            // 两侧全圆、右下角收一点：做出"从用户那边发出来"
+                            // 的方向感，又不至于像个方框
+                            .rounded(px(18.0))
+                            .rounded_br(px(6.0))
+                            // 中性灰底，不用品牌色：一句用户提问不值得占用
+                            // 全站最重的那个颜色。品牌蓝留给发送按钮和
+                            // 侧栏选中条，那里才需要"看这里"
+                            .bg(rgb(BG_TOOL))
                             .px_4()
                             .py_3()
                             .child(col.context_menu(copy_context_menu(m.text.clone()))),
