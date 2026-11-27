@@ -547,6 +547,11 @@ struct ChatView {
     ///
     /// 只到组这一层：组内的每一步仍然默认折叠，点开才看命令与输出。
     collapsed_tools: std::collections::HashSet<String>,
+    /// 侧栏会话列表的滚动状态。
+    ///
+    /// 只为了一件事：判断"下面还有没有会话"。没有 handle 就拿不到滚动
+    /// 偏移量，也就没法在列表底部提示用户继续往下滚。
+    session_scroll: gpui::ScrollHandle,
     /// 哪些 provider 的模型列表被展开了（按 provider 名记）。
     ///
     /// 从目录里选一家就带进十几个模型，anthropic 十八个、openrouter 四百多，
@@ -997,6 +1002,7 @@ impl ChatView {
             expanded_tools: std::collections::HashSet::new(),
             collapsed_tools: std::collections::HashSet::new(),
             hovered_mark: None,
+            session_scroll: gpui::ScrollHandle::new(),
             models_expanded: std::collections::HashSet::new(),
             extensions: zex_extension::scan_default(),
             ext_mtimes: std::collections::HashMap::new(),
@@ -7844,7 +7850,12 @@ impl ChatView {
             .border_t_1()
             .border_color(rgb(palette().border_soft));
 
-        // 入口行：去扩展设置页
+        let collapsed = self.config.apps_collapsed;
+
+        // 入口行：左边箭头折叠/展开，其余部分去扩展设置页。
+        //
+        // 两个动作挤在一行里，所以箭头必须自己吃掉点击（stop_propagation）：
+        // 否则点折叠时会顺手把设置页打开，用户以为点错了
         col = col.child(
             div()
                 .w_full()
@@ -7858,6 +7869,33 @@ impl ChatView {
                 .text_color(rgb(palette().text_muted))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(palette().bg_hover)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(14.0))
+                        .flex()
+                        .items_center()
+                        .child(
+                            Icon::new(if collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .text_size(px(12.0))
+                            .text_color(rgb(palette().text_dim)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                                this.config.apps_collapsed = !this.config.apps_collapsed;
+                                // 立刻落盘：收起来就是想要它一直收着，
+                                // 只在内存里记着的话下次启动又撑开了
+                                let _ = zex_app::save_file_config(&this.config);
+                                cx.notify();
+                            }),
+                        ),
+                )
                 .child(
                     Icon::new(IconName::Blocks)
                         .text_size(px(14.0))
@@ -7882,7 +7920,10 @@ impl ChatView {
         );
 
         // 已固定的扩展。配置里有、目录里没了的一律跳过（卸载后残留）
-        for ext in &self.extensions {
+        //
+        // 折叠起来就一条都不画：连"应用"这一行都留着，是因为它还是
+        // 进设置页的入口 —— 折叠的是列表，不是入口本身
+        for ext in self.extensions.iter().filter(|_| !collapsed) {
             if !self.config.pinned_extensions.iter().any(|x| x == &ext.id) {
                 continue;
             }
@@ -7956,6 +7997,75 @@ impl ChatView {
         }
 
         col.into_any_element()
+    }
+
+    /// 会话列表 + 底部「还有更多」的提示。
+    ///
+    /// 提示只在**确实还有内容没露出来**时出现：滚动偏移量的 y 是负值
+    /// （gpui 把滚动范围 clamp 在 `[-max, 0]`），所以"离底部还有距离"
+    /// 等价于 `offset.y > -max.y`。没有 max 时（内容没溢出）两者都是 0，
+    /// 判断自然不成立，不必单独排除。
+    fn render_session_list(&self, list: gpui::Div, cx: &mut Context<Self>) -> AnyElement {
+        let offset = self.session_scroll.offset().y;
+        let max = self.session_scroll.max_offset().y;
+        let has_more = max > px(0.0) && offset > -max + px(2.0);
+
+        let mut wrap = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("session-list-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.session_scroll)
+                    .child(list),
+            );
+
+        if has_more {
+            // 一层从透明渐到侧栏底色的遮罩 + 一个小箭头。
+            //
+            // 不裁剪的滚动区看起来是"列表到这里就结束了"，用户不会想到
+            // 还能往下滚 —— 遮罩把最后一行"切"出一个软边，箭头明说还有。
+            // 点它直接滚到底，省得用户一点点蹭。
+            let bg: gpui::Hsla = rgb(palette().bg_sidebar).into();
+            wrap = wrap.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(40.0))
+                    .flex()
+                    .items_end()
+                    .justify_center()
+                    .pb_1()
+                    .cursor_pointer()
+                    .bg(gpui::linear_gradient(
+                        180.0,
+                        gpui::linear_color_stop(bg.alpha(0.0), 0.0),
+                        gpui::linear_color_stop(bg, 0.9),
+                    ))
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .text_size(px(14.0))
+                            .text_color(rgb(palette().text_dim)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                            this.session_scroll.scroll_to_bottom();
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+
+        wrap.into_any_element()
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -8156,14 +8266,7 @@ impl ChatView {
             // 照样按自己的高度画出去 —— 直接盖在下面的应用列表上。
             // `min_h(px(0))` 是配套的：不置零的话 flex 项的最小高度是
             // 内容高度，压不下去，等于没压
-            .child(
-                div()
-                    .id("session-list-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .child(list),
-            )
+            .child(self.render_session_list(list, cx))
             // 扩展入口 + 已固定的扩展
             .child(self.render_sidebar_extensions(cx))
             // 底部图标

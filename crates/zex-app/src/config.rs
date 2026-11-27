@@ -114,6 +114,12 @@ pub struct FileConfig {
     /// 外观：明暗跟着谁走、用哪套主题。
     #[serde(default)]
     pub theme: ThemePrefs,
+    /// 侧栏「应用」那一栏是否折叠。
+    ///
+    /// 存进配置而不是只记在内存里：用户收起来过一次，就是想让它一直收着，
+    /// 每次启动又自动撑开等于没记住。
+    #[serde(default)]
+    pub apps_collapsed: bool,
 }
 
 /// 外观偏好。
