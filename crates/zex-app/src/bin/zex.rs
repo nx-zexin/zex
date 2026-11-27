@@ -3225,16 +3225,46 @@ fn md_style_flat(scale: f32) -> TextViewStyle {
 /// 相同就认为"调用方没设置"，直接不挂高亮器。所以这里克隆一份
 /// 内容相同但地址不同的实例，且只建一次 —— 每帧新建会让代码块
 /// 每帧重新解析。
+/// 按窗口的系统外观切换配色。
+///
+/// 系统改了明暗（或者用户手动选了一套）之后，要同时做三件事：
+/// 换全局 `Palette`（我们自己的 UI 读它）、换组件库的 `Theme`
+/// （`Button` / `Input` 那些读它）、通知所有窗口重绘。
+/// 少做一件就会出现"主窗口变深色了，按钮还是白的"。
+fn apply_appearance(appearance: gpui::WindowAppearance, cx: &mut gpui::App) {
+    let dark = matches!(
+        appearance,
+        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+    );
+    zex_app::theme::set_palette(zex_app::theme::Palette::for_dark(dark));
+    gpui_kit::component::Theme::change(
+        if dark {
+            gpui_kit::component::ThemeMode::Dark
+        } else {
+            gpui_kit::component::ThemeMode::Light
+        },
+        None,
+        cx,
+    );
+    cx.refresh_windows();
+}
+
 fn hl_theme() -> std::sync::Arc<gpui_kit::component::highlighter::HighlightTheme> {
-    static HL: std::sync::OnceLock<
-        std::sync::Arc<gpui_kit::component::highlighter::HighlightTheme>,
-    > = std::sync::OnceLock::new();
-    HL.get_or_init(|| {
-        std::sync::Arc::new(
-            (*gpui_kit::component::highlighter::HighlightTheme::default_light()).clone(),
-        )
-    })
-    .clone()
+    use gpui_kit::component::highlighter::HighlightTheme;
+    // 深浅两套各缓存一份，而不是共用一个 OnceLock：共用的话切到深色主题时
+    // 还在用浅色语法配色，浅底深字的颜色画在深底上会糊成一片。
+    static LIGHT: std::sync::OnceLock<std::sync::Arc<HighlightTheme>> =
+        std::sync::OnceLock::new();
+    static DARK: std::sync::OnceLock<std::sync::Arc<HighlightTheme>> =
+        std::sync::OnceLock::new();
+    if palette().is_dark {
+        DARK.get_or_init(|| std::sync::Arc::new((*HighlightTheme::default_dark()).clone()))
+            .clone()
+    } else {
+        LIGHT
+            .get_or_init(|| std::sync::Arc::new((*HighlightTheme::default_light()).clone()))
+            .clone()
+    }
 }
 
 /// 从工具参数里猜语言，用于高亮结果块。
@@ -9962,7 +9992,9 @@ fn main() {
         .with_assets(ZexAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            // 设计稿是浅色主题
+            // 组件库主题先按浅色装上，真正的明暗在窗口建出来之后
+            // 按系统外观定（见 open_window 里的 apply_appearance）：
+            // 这里拿不到窗口，也就拿不到系统外观
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Light, None, cx);
             apply_platform_font(cx);
 
@@ -10024,6 +10056,22 @@ fn main() {
                         cx,
                     )
                 });
+
+                // 跟随系统明暗：系统切了主题，界面立刻跟着变。
+                // 先按当前外观定一次，再挂监听 —— 否则启动瞬间会是
+                // 浅色（`Palette` 的默认值），闪一下才变深
+                apply_appearance(window.appearance(), cx);
+                {
+                    let weak = view.downgrade();
+                    // detach：订阅活到窗口本身销毁为止。不 detach 的话
+                    // 返回值一 drop 就退订了，回调永远不会被调用
+                    window
+                        .observe_window_appearance(move |window, cx| {
+                            apply_appearance(window.appearance(), cx);
+                            let _ = weak.update(cx, |_, cx| cx.notify());
+                        })
+                        .detach();
+                }
 
                 // 关窗拦截：还有任务在跑就停下来问一句，而不是直接掐掉。
                 // 不做托盘 —— Linux 的托盘在 Wayland 下不可靠，而且用户

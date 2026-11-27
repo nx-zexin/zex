@@ -76,6 +76,13 @@ pub struct Palette {
     /// 深浅主题下都接近纯黑：遮罩的作用是"把底下压下去"，
     /// 深色主题里再换成一个浅色就变成"把底下打亮"了，意思正好反了。
     pub overlay: u32,
+
+    /// 这套配色是不是深色。
+    ///
+    /// 有些东西不是"颜色"但也得跟着深浅变 —— 代码块的高亮配色、窗口的
+    /// 系统外观（决定原生滚动条和标题栏的明暗）。它们需要一个明确的开关，
+    /// 而不是从 `bg_main` 反推亮度：反推出来的值在自定义主题里不可靠。
+    pub is_dark: bool,
 }
 
 impl Palette {
@@ -107,6 +114,8 @@ impl Palette {
             danger_soft: 0xFEE2E2,
 
             overlay: 0x000000,
+
+            is_dark: false,
         }
     }
 
@@ -144,6 +153,8 @@ impl Palette {
             danger_soft: 0x3B1A1A,
 
             overlay: 0x000000,
+
+            is_dark: true,
         }
     }
 }
@@ -151,6 +162,13 @@ impl Palette {
 impl Default for Palette {
     fn default() -> Self {
         Self::light()
+    }
+}
+
+impl Palette {
+    /// 按深浅取那一套内置配色。
+    pub const fn for_dark(dark: bool) -> Self {
+        if dark { Self::dark() } else { Self::light() }
     }
 }
 
@@ -213,6 +231,7 @@ mod tests {
         assert_eq!(p.danger, 0xDC2626);
         assert_eq!(p.danger_soft, 0xFEE2E2);
         assert_eq!(p.overlay, 0x000000);
+        assert!(!p.is_dark);
     }
 
     /// 深色和浅色必须是两套，抄错一份（复制粘贴改一半）很难靠肉眼发现。
