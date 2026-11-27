@@ -5548,8 +5548,8 @@ impl ChatView {
     /// 设置页：左侧分区导航，右侧内容。
     fn render_settings(&self, tab: SettingsTab, cx: &mut Context<Self>) -> AnyElement {
         let items: [(SettingsTab, &str, &str); 6] = [
-            (SettingsTab::Appearance, "外观", "明暗与配色"),
             (SettingsTab::Model, "模型", "provider 与默认模型"),
+            (SettingsTab::Appearance, "外观", "明暗与配色"),
             (SettingsTab::Skill, "技能", "可复用的能力包"),
             (SettingsTab::Mcp, "MCP", "外部工具服务"),
             (SettingsTab::Extension, "应用", "自己写的小应用"),
