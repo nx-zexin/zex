@@ -790,6 +790,21 @@ pub fn spawn_core(
                                 let _ = ev.send(CoreEvent::Transcribed { text, error }).await;
                             });
                         }
+                        UiCommand::ParseAutomation { input } => {
+                            // 和转写一样：非对话调用，走内核的 tokio 运行时。
+                            // UI 侧不能直接发这个请求 —— 那个 executor 不是
+                            // tokio，`reqwest` 会 panic
+                            let http = agent.http().clone();
+                            let provider = agent.provider().clone();
+                            let model = agent.config().model.clone();
+                            let cwd = agent.config().cwd.display().to_string();
+                            let ev = ev_tx.clone();
+                            tokio::spawn(async move {
+                                let args =
+                                    planner::ask_raw(&http, &provider, &model, &input, &cwd).await;
+                                let _ = ev.send(CoreEvent::AutomationPlanned { args }).await;
+                            });
+                        }
                         UiCommand::Approve { id, remember } => {
                             let _ = broker
                                 .resolve(&id, ApprovalDecision::Approve { remember })

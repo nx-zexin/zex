@@ -2561,7 +2561,7 @@ impl ChatView {
         true
     }
 
-    fn handle_event(&mut self, ev: CoreEvent, cx: &mut Context<Self>) {
+    fn handle_event(&mut self, ev: CoreEvent, window: &mut Window, cx: &mut Context<Self>) {
         // 扩展自检请求：工具那边在等回音，必须由 UI 线程画一帧才答得出来
         if let CoreEvent::ExtensionCheck { id, app_id } = &ev {
             let (id, app_id) = (id.clone(), app_id.clone());
@@ -2875,6 +2875,17 @@ impl ChatView {
                     kind: MsgKind::System,
                     text: message,
                 });
+            }
+            CoreEvent::AutomationPlanned { args } => {
+                self.auto_parsing = false;
+                match args {
+                    Ok(value) => match zex_app::planner::parse_args(&value) {
+                        Ok(plan) => self.apply_plan(plan, window, cx),
+                        Err(e) => self.status = format!("解析结果不完整：{e}"),
+                    },
+                    Err(e) => self.status = format!("解析失败：{e}"),
+                }
+                cx.notify();
             }
             CoreEvent::SessionTitled { session, title } => {
                 // 侧栏和当前标题一起更新：这个事件既可能来自自动起名，
@@ -4689,8 +4700,9 @@ impl ChatView {
 
     /// 把自然语言丢给模型解析，然后填进表单。
     ///
-    /// 解析结果不直接生效：填进表单、权限默认全不勾，用户逐项确认。
-    fn parse_automation_nl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 请求走内核（它有自己的 tokio 运行时），结果经事件通道绕回来 ——
+    /// UI 的 executor 不是 tokio，在这里直接 `reqwest` 会 panic。
+    fn parse_automation_nl(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let input = self.auto_nl.read(cx).value().trim().to_string();
         if input.is_empty() {
             self.status = "先说一下你想让它做什么".into();
@@ -4700,70 +4712,52 @@ impl ChatView {
         self.auto_parsing = true;
         cx.notify();
 
-        let cfg = match zex_app::load() {
-            Ok(c) => c,
-            Err(e) => {
-                self.auto_parsing = false;
-                self.status = format!("读配置失败：{e}");
-                cx.notify();
-                return;
-            }
-        };
-        let model = self
-            .selected_model
-            .clone()
-            .and_then(|m| m.split_once('/').map(|(_, rest)| rest.to_string()))
-            .unwrap_or_else(|| self.model.clone());
-        let cwd = self.cwd.clone();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let result = match zex_llm::build_http_client() {
-                Ok(http) => zex_app::planner::ask(&http, &cfg.provider, &model, &input, &cwd).await,
-                Err(e) => Err(format!("建 HTTP 客户端失败：{e}")),
-            };
-            this.update_in(cx, |this, window, cx| {
-                this.auto_parsing = false;
-                match result {
-                    Ok(plan) => {
-                        this.auto_name
-                            .update(cx, |st, cx| st.set_value(plan.name.clone(), window, cx));
-                        this.auto_prompt
-                            .update(cx, |st, cx| st.set_value(plan.prompt.clone(), window, cx));
-                        match &plan.schedule {
-                            zex_store::automations::Schedule::Daily { hour, minute } => {
-                                this.auto_kind = AutoKind::Daily;
-                                this.auto_time.update(cx, |st, cx| {
-                                    st.set_value(format!("{hour:02}:{minute:02}"), window, cx)
-                                });
-                            }
-                            zex_store::automations::Schedule::EveryHours { hours } => {
-                                this.auto_kind = AutoKind::Hours;
-                                this.auto_hours.update(cx, |st, cx| {
-                                    st.set_value(hours.to_string(), window, cx)
-                                });
-                            }
-                            // 每周哪几天界面上还没做，退化成每天同一时刻
-                            zex_store::automations::Schedule::Weekly { hour, minute, .. } => {
-                                this.auto_kind = AutoKind::Daily;
-                                this.auto_time.update(cx, |st, cx| {
-                                    st.set_value(format!("{hour:02}:{minute:02}"), window, cx)
-                                });
-                            }
-                        }
-                        this.auto_suggested = plan.suggested_scope.clone();
-                        // 建议归建议：勾选状态一律从零开始
-                        this.auto_scope = zex_core::scope::AutoScope::default();
-                        this.status = "解析完成。下面几项确认一下再保存。".into();
-                    }
-                    Err(e) => {
-                        this.status = format!("解析失败：{e}");
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
+        let tx = self.cmd_tx.clone();
+        cx.spawn(async move |_this, _cx| {
+            let _ = tx.send(UiCommand::ParseAutomation { input }).await;
         })
         .detach();
+    }
+
+    /// 把解析出来的计划填进表单。
+    ///
+    /// 权限**一律从零开始**：模型建议只是显示，勾选状态必须由用户建立。
+    /// 这条不是体验选择 —— 让模型给自己发授权，等于自动任务的安全模型
+    /// 从根上就不成立。
+    fn apply_plan(
+        &mut self,
+        plan: zex_app::planner::Plan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.auto_name
+            .update(cx, |st, cx| st.set_value(plan.name, window, cx));
+        self.auto_prompt
+            .update(cx, |st, cx| st.set_value(plan.prompt, window, cx));
+        match &plan.schedule {
+            zex_store::automations::Schedule::Daily { hour, minute } => {
+                self.auto_kind = AutoKind::Daily;
+                self.auto_time.update(cx, |st, cx| {
+                    st.set_value(format!("{hour:02}:{minute:02}"), window, cx)
+                });
+            }
+            zex_store::automations::Schedule::EveryHours { hours } => {
+                self.auto_kind = AutoKind::Hours;
+                self.auto_hours
+                    .update(cx, |st, cx| st.set_value(hours.to_string(), window, cx));
+            }
+            // 每周哪几天界面上还没做，退化成每天同一时刻
+            zex_store::automations::Schedule::Weekly { hour, minute, .. } => {
+                self.auto_kind = AutoKind::Daily;
+                self.auto_time.update(cx, |st, cx| {
+                    st.set_value(format!("{hour:02}:{minute:02}"), window, cx)
+                });
+            }
+        }
+        self.auto_suggested = plan.suggested_scope;
+        self.auto_scope = zex_core::scope::AutoScope::default();
+        self.status = "解析完成。下面几项确认一下再保存。".into();
+        cx.notify();
     }
 
     /// 从库里重读自动任务列表。
@@ -11573,7 +11567,7 @@ fn main() {
             cx.spawn(async move |cx| {
                 while let Some(ev) = event_rx.recv().await {
                     let alive = weak
-                        .update(cx, |this, cx| this.handle_event(ev, cx))
+                        .update_in(cx, |this, window, cx| this.handle_event(ev, window, cx))
                         .is_ok();
                     if !alive {
                         break;

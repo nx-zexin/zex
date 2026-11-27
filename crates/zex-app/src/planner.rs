@@ -12,6 +12,15 @@
 //! 工具参数本身受 schema 约束，模型没法"顺便多说两句"：它要么把参数
 //! 填对，要么调不动。这比事后清理输出可靠一个量级。
 //!
+//! ## 两段式
+//!
+//! [`ask_raw`] 发请求、把工具参数原样带回（要在 tokio 运行时里跑）；
+//! [`parse_args`] 把参数变成 [`Plan`]（纯函数，可测）。
+//!
+//! 拆开的原因不只是可测性：UI 的 executor 不是 tokio，直接在 UI 侧
+//! 发请求会 panic（`there is no reactor running`）。所以请求走内核的
+//! 运行时，解析留在 UI —— 中间用事件通道传一段 `Value`。
+//!
 //! ## 解析结果是建议，不是决定
 //!
 //! 这里产出的权限（`suggested_scope`）**只是给人看的建议**，绝不能被
@@ -217,17 +226,20 @@ fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
-/// 问模型要一个计划。
+/// 问模型要一份计划参数，原样返回工具调用的 arguments。
 ///
-/// 网络部分刻意做薄：所有判定都在 [`parse_args`] 里，这样测试不需要
-/// 起一个假的服务端。
-pub async fn ask(
+/// **必须在 tokio 运行时里调用**（`reqwest` 需要 reactor）。UI 侧拿到的是
+/// 这段的返回值经事件通道绕回来的 `Value`，再由 [`parse_args`] 解析成 `Plan`。
+///
+/// 拆成两半是为了让判定部分能单独测：网络这一段没什么可断言的，
+/// 真正会出错的地方全在 [`parse_args`]。
+pub async fn ask_raw(
     http: &reqwest::Client,
     provider: &zex_llm::ProviderConfig,
     model: &str,
     user_input: &str,
     cwd: &str,
-) -> Result<Plan, String> {
+) -> Result<Value, String> {
     let now = chrono::Local::now()
         .format("%Y-%m-%d %H:%M（周%u）")
         .to_string();
@@ -262,7 +274,7 @@ pub async fn ask(
             }
         })?;
 
-    parse_args(&call.arguments)
+    Ok(call.arguments.clone())
 }
 
 #[cfg(test)]

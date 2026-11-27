@@ -145,6 +145,15 @@ pub enum CoreEvent {
         /// 描述。
         message: String,
     },
+    /// 自动任务的计划解析结果（自然语言 → 结构化参数）。
+    ///
+    /// 携带的是**工具调用的原始参数**而不是解析好的计划：`Plan` 定义在
+    /// `zex-app::planner`，内核不认识它。解析是纯函数，放在 UI 侧做，
+    /// 内核只负责"发一次请求、把模型的回答原样带回来"。
+    AutomationPlanned {
+        /// 成功时是 `plan_automation` 的参数；失败时是给人看的错误说明。
+        args: std::result::Result<serde_json::Value, String>,
+    },
     /// 致命错误。
     Fatal {
         /// 描述。
@@ -524,6 +533,15 @@ pub enum UiCommand {
     Transcribe {
         /// 16 位 PCM 单声道 WAV。
         audio: Vec<u8>,
+    },
+    /// 把一句自然语言解析成自动任务的参数。
+    ///
+    /// 走内核而不是 UI 侧直接调：`reqwest` 需要一个 tokio reactor，
+    /// 而 UI 的 executor 不是 tokio —— 直接在 UI 侧发请求会 panic
+    /// （实测 `there is no reactor running`）。
+    ParseAutomation {
+        /// 用户说的那句话。
+        input: String,
     },
 
     /// 开一个新会话。
