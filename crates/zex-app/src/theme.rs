@@ -200,6 +200,230 @@ pub fn set_palette(next: Palette) {
     }
 }
 
+// ─── 主题文件 ───
+
+/// 用户写的主题文件（`~/.zex/themes/*.json`）。
+///
+/// 一个文件里放深浅两套，系统切换明暗时自动挑对应那套。缺哪一套就回退
+/// 内置的对应配色 —— 只想要深色、或者只想改浅色的几个颜色，都允许。
+///
+/// 字段名和 [`Palette`] 完全一致：看代码和看配置文件是同一套词汇，
+/// 不用维护一张映射表。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ThemeFile {
+    /// 主题名，显示在设置页里。
+    pub name: String,
+    /// 作者，纯展示。
+    #[serde(default)]
+    pub author: Option<String>,
+    /// 浅色那一套。
+    #[serde(default)]
+    pub light: Option<RawPalette>,
+    /// 深色那一套。
+    #[serde(default)]
+    pub dark: Option<RawPalette>,
+}
+
+/// 主题文件里的一套配色：字段全部可选，没写的沿用内置默认。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawPalette {
+    /// 主背景。
+    pub bg_main: Option<String>,
+    /// 侧栏背景。
+    pub bg_sidebar: Option<String>,
+    /// 悬停底色。
+    pub bg_hover: Option<String>,
+    /// 次级容器。
+    pub bg_tool: Option<String>,
+    /// 结果区。
+    pub bg_result: Option<String>,
+    /// 输入框底色。
+    pub bg_input: Option<String>,
+    /// 正文。
+    pub text: Option<String>,
+    /// 次级文字。
+    pub text_muted: Option<String>,
+    /// 三级文字。
+    pub text_dim: Option<String>,
+    /// 主线。
+    pub border: Option<String>,
+    /// 弱线。
+    pub border_soft: Option<String>,
+    /// 品牌色。
+    pub brand: Option<String>,
+    /// 品牌浅底。
+    pub brand_soft: Option<String>,
+    /// 品牌描边。
+    pub brand_border: Option<String>,
+    /// 品牌底上的前景。
+    pub on_brand: Option<String>,
+    /// 成功。
+    pub ok: Option<String>,
+    /// 成功浅底。
+    pub ok_soft: Option<String>,
+    /// 危险。
+    pub danger: Option<String>,
+    /// 危险浅底。
+    pub danger_soft: Option<String>,
+    /// 遮罩。
+    pub overlay: Option<String>,
+}
+
+/// 解析 `#rrggbb` / `#rgb` / `rrggbb`。带 alpha 的八位形式只取前六位。
+fn parse_hex(raw: &str) -> Option<u32> {
+    let t = raw.trim().trim_start_matches('#');
+    match t.len() {
+        // #abc → aabbcc：三位简写逐位翻倍，和 CSS 一致
+        3 => {
+            let mut out = String::with_capacity(6);
+            for ch in t.chars() {
+                out.push(ch);
+                out.push(ch);
+            }
+            u32::from_str_radix(&out, 16).ok()
+        }
+        6 => u32::from_str_radix(t, 16).ok(),
+        // 透明度丢弃：Palette 存的是不透明色，需要半透明的地方
+        // 由调用处自己叠（遮罩就是这么用的）
+        8 => u32::from_str_radix(&t[..6], 16).ok(),
+        _ => None,
+    }
+}
+
+/// 把文件里写的那几个字段盖到 `base` 上。
+///
+/// 写错一个字段不该让整套主题作废：错的那个跳过、记一条问题，其余照常生效。
+/// 用户改配色时最常见的状态就是"改了一半、其中一个手滑打错"。
+fn overlay_raw(base: &mut Palette, raw: &RawPalette, problems: &mut Vec<String>) {
+    macro_rules! apply {
+        ($($field:ident),* $(,)?) => {
+            $(
+                if let Some(v) = raw.$field.as_deref() {
+                    match parse_hex(v) {
+                        Some(c) => base.$field = c,
+                        None => problems.push(format!(
+                            "`{}` 的值 `{}` 看不懂（要 #rrggbb 这种），已跳过",
+                            stringify!($field), v
+                        )),
+                    }
+                }
+            )*
+        };
+    }
+    apply!(
+        bg_main,
+        bg_sidebar,
+        bg_hover,
+        bg_tool,
+        bg_result,
+        bg_input,
+        text,
+        text_muted,
+        text_dim,
+        border,
+        border_soft,
+        brand,
+        brand_soft,
+        brand_border,
+        on_brand,
+        ok,
+        ok_soft,
+        danger,
+        danger_soft,
+        overlay,
+    );
+}
+
+/// 一套已经解析好、可以直接用的主题。
+#[derive(Debug, Clone)]
+pub struct ResolvedTheme {
+    /// 主题名。
+    pub name: String,
+    /// 浅色那套。
+    pub light: Palette,
+    /// 深色那套。
+    pub dark: Palette,
+    /// 解析过程中跳过的东西（颜色值写错之类）。非空时应该让用户看见。
+    pub problems: Vec<String>,
+}
+
+impl ResolvedTheme {
+    /// 按深浅取对应的那套。
+    pub fn palette(&self, dark: bool) -> Palette {
+        if dark { self.dark } else { self.light }
+    }
+}
+
+/// 把一份主题文件解析成可用的主题。返回 `None` 表示连名字或 JSON 都不成立。
+pub fn resolve(file: &ThemeFile) -> ResolvedTheme {
+    let mut problems = Vec::new();
+    let mut light = Palette::light();
+    let mut dark = Palette::dark();
+    if let Some(raw) = &file.light {
+        overlay_raw(&mut light, raw, &mut problems);
+    }
+    if let Some(raw) = &file.dark {
+        overlay_raw(&mut dark, raw, &mut problems);
+    }
+    // 深浅标记不跟着文件走：它由"这是 light 段还是 dark 段"决定，
+    // 让用户在颜色里写一个 is_dark 只会自相矛盾
+    light.is_dark = false;
+    dark.is_dark = true;
+    ResolvedTheme {
+        name: file.name.clone(),
+        light,
+        dark,
+        problems,
+    }
+}
+
+/// 主题文件放在哪：`~/.zex/themes/`。
+pub fn themes_dir() -> std::path::PathBuf {
+    crate::config::config_dir().join("themes")
+}
+
+/// 读一个目录下的全部主题文件。
+///
+/// 坏文件跳过并记一条问题，不中断其余主题的加载：一个写错的 JSON 不该
+/// 让用户其他几套主题一起消失。
+pub fn load_dir(dir: &std::path::Path) -> (Vec<ResolvedTheme>, Vec<String>) {
+    let mut themes = Vec::new();
+    let mut problems = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        // 目录不存在是正常状态：用户还没建过主题
+        Err(_) => return (themes, problems),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                problems.push(format!("{name}: 读不了（{e}）"));
+                continue;
+            }
+        };
+        match serde_json::from_str::<ThemeFile>(&text) {
+            Ok(file) => {
+                let mut resolved = resolve(&file);
+                // 问题前面挂上文件名，用户才知道该去改哪个
+                for p in resolved.problems.drain(..) {
+                    problems.push(format!("{name}: {p}"));
+                }
+                themes.push(resolved);
+            }
+            Err(e) => problems.push(format!("{name}: JSON 解析失败（{e}）")),
+        }
+    }
+    themes.sort_by(|a, b| a.name.cmp(&b.name));
+    (themes, problems)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +474,85 @@ mod tests {
         assert!(lum(d.bg_main) < 64.0, "深色主背景不够深");
         assert!(lum(d.text) > 190.0, "深色主题的正文不够亮");
         assert!(lum(l.bg_main) > 200.0, "浅色主背景不够浅");
+    }
+
+    #[test]
+    fn parse_hex_accepts_the_usual_forms() {
+        assert_eq!(parse_hex("#2563eb"), Some(0x2563EB));
+        assert_eq!(parse_hex("2563eb"), Some(0x2563EB));
+        assert_eq!(parse_hex("  #2563EB  "), Some(0x2563EB));
+        // 三位简写逐位翻倍
+        assert_eq!(parse_hex("#abc"), Some(0xAABBCC));
+        // 八位只取前六位，alpha 丢掉
+        assert_eq!(parse_hex("#2563eb80"), Some(0x2563EB));
+        assert_eq!(parse_hex("#12345"), None);
+        assert_eq!(parse_hex("nope"), None);
+        assert_eq!(parse_hex(""), None);
+    }
+
+    #[test]
+    fn partial_theme_only_overrides_what_it_mentions() {
+        let file: ThemeFile = serde_json::from_str(
+            r##"{ "name": "半个", "light": { "brand": "#ff0000" } }"##,
+        )
+        .expect("应该能解析");
+        let resolved = resolve(&file);
+        assert_eq!(resolved.light.brand, 0xFF0000);
+        // 没写的沿用内置
+        assert_eq!(resolved.light.bg_main, Palette::light().bg_main);
+        assert_eq!(resolved.light.text, Palette::light().text);
+        // 没给 dark 段就整套回退内置深色
+        assert_eq!(resolved.dark, Palette::dark());
+        assert!(resolved.problems.is_empty());
+    }
+
+    #[test]
+    fn a_typo_in_one_color_does_not_kill_the_theme() {
+        let file: ThemeFile = serde_json::from_str(
+            r##"{ "name": "手滑", "light": { "brand": "blue", "text": "#111111" } }"##,
+        )
+        .expect("应该能解析");
+        let resolved = resolve(&file);
+        // 好的那个生效
+        assert_eq!(resolved.light.text, 0x111111);
+        // 坏的那个跳过，保留默认
+        assert_eq!(resolved.light.brand, Palette::light().brand);
+        assert_eq!(resolved.problems.len(), 1);
+        assert!(resolved.problems[0].contains("brand"));
+    }
+
+    /// 字段名写错要报错，不能静默忽略——否则用户改了半天以为生效了，
+    /// 其实是改了一个不存在的字段。
+    #[test]
+    fn unknown_field_is_rejected_loudly() {
+        let err = serde_json::from_str::<ThemeFile>(
+            r##"{ "name": "拼错", "light": { "brnad": "#ff0000" } }"##,
+        );
+        assert!(err.is_err(), "拼错的字段名应该直接报错");
+    }
+
+    #[test]
+    fn palette_picks_the_right_half() {
+        let file: ThemeFile = serde_json::from_str(
+            r##"{
+                "name": "两套",
+                "light": { "bg_main": "#ffffff" },
+                "dark":  { "bg_main": "#000000" }
+            }"##,
+        )
+        .expect("应该能解析");
+        let resolved = resolve(&file);
+        assert_eq!(resolved.palette(false).bg_main, 0xFFFFFF);
+        assert_eq!(resolved.palette(true).bg_main, 0x000000);
+        assert!(!resolved.palette(false).is_dark);
+        assert!(resolved.palette(true).is_dark);
+    }
+
+    #[test]
+    fn missing_dir_is_not_an_error() {
+        let (themes, problems) = load_dir(std::path::Path::new("/nonexistent/zex/themes"));
+        assert!(themes.is_empty());
+        assert!(problems.is_empty(), "目录不存在是正常状态，不该报警");
     }
 
     #[test]
