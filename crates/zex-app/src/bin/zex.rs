@@ -7829,12 +7829,18 @@ impl ChatView {
     /// 藏起来的话用户永远找不到第二次。
     fn render_sidebar_extensions(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut col = div()
+            .id("sidebar-apps-scroll")
             .flex()
             .flex_col()
             .gap_1()
             .px_3()
             .pt_2()
             .pb_2()
+            // 上限取可用高度的四成 + 内部滚动：窗口压矮时这一块跟着收，
+            // 而不是死守 280px 把上面挤没。正常窗口下内容（入口 + 几个
+            // 固定扩展）远不到四成，等于没有上限
+            .max_h(relative(0.4))
+            .overflow_y_scroll()
             .border_t_1()
             .border_color(rgb(palette().border_soft));
 
@@ -8144,7 +8150,20 @@ impl ChatView {
                 ),
             )
             .child(section_label("最近会话"))
-            .child(div().flex_1().min_h(px(0.0)).child(list))
+            // 会话多到放不下时在这一块内部滚动。
+            //
+            // 少了 `overflow_y_scroll`，`flex_1` 只是把容器压小，里面的行
+            // 照样按自己的高度画出去 —— 直接盖在下面的应用列表上。
+            // `min_h(px(0))` 是配套的：不置零的话 flex 项的最小高度是
+            // 内容高度，压不下去，等于没压
+            .child(
+                div()
+                    .id("session-list-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .child(list),
+            )
             // 扩展入口 + 已固定的扩展
             .child(self.render_sidebar_extensions(cx))
             // 底部图标
