@@ -583,6 +583,8 @@ struct ChatView {
     auto_suggested: zex_core::scope::AutoScope,
     /// 用户勾选出来的权限（默认全空 = 只读）。
     auto_scope: zex_core::scope::AutoScope,
+    /// 手工添加权限时填的路径 / 命令名。
+    auto_scope_input: Entity<InputState>,
     /// 侧栏会话列表的滚动状态。
     ///
     /// 只为了一件事：判断"下面还有没有会话"。没有 handle 就拿不到滚动
@@ -718,6 +720,8 @@ impl ChatView {
         });
         let auto_time = cx.new(|cx| InputState::new(window, cx).placeholder("09:00"));
         let auto_hours = cx.new(|cx| InputState::new(window, cx).placeholder("2"));
+        let auto_scope_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("~/Downloads/**  或  mv"));
         let auto_nl = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("说一下你想让它什么时候做什么，比如：每天早上九点整理下载文件夹")
@@ -1060,6 +1064,7 @@ impl ChatView {
             auto_parsing: false,
             auto_suggested: zex_core::scope::AutoScope::default(),
             auto_scope: zex_core::scope::AutoScope::default(),
+            auto_scope_input,
             session_scroll: gpui::ScrollHandle::new(),
             models_expanded: std::collections::HashSet::new(),
             extensions: zex_extension::scan_default(),
@@ -4596,28 +4601,11 @@ impl ChatView {
         let suggested = self.auto_suggested.clone();
         let picked = self.auto_scope.clone();
 
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(label_text("允许它做什么"));
-
-        if suggested.is_empty() {
-            return col
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(palette().text_muted))
-                        .child("这个任务不需要任何写权限：能看、能查，不会改东西。"),
-                )
-                .into_any_element();
-        }
-
-        // 勾一下要改哪一项。
-        //
-        // 用枚举而不是闭包：闭包要带 `&mut Self` 和 `&mut Context`，
-        // 类型长到触发 clippy 的 type_complexity，而它的内容其实只有
-        // "改哪一项"这一件事
+        /// 勾一下要改哪一项。
+        ///
+        /// 用枚举而不是闭包：闭包要带 `&mut Self` 和 `&mut Context`，
+        /// 类型长到触发 clippy 的 type_complexity，而它的内容其实只有
+        /// "改哪一项"这一件事。
         enum Pick {
             Write(String),
             Shell(String),
@@ -4693,54 +4681,138 @@ impl ChatView {
                 )
             };
 
-        for (i, path) in suggested.write.iter().enumerate() {
-            let p = path.clone();
-            let is_on = picked.write.contains(path);
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(label_text("允许它做什么"));
+
+        // 已勾选的项排在最前面，用户一眼看到"现在给了什么"
+        for (i, path) in picked.write.iter().enumerate() {
             col = col.child(checkbox(
-                format!("scope-write-{i}"),
+                format!("scope-write-on-{i}"),
                 format!("写 {path}"),
-                Some("模型建议".into()),
-                is_on,
-                Pick::Write(p),
+                None,
+                true,
+                Pick::Write(path.clone()),
             ));
         }
-        for (i, prog) in suggested.shell.iter().enumerate() {
-            let p = prog.clone();
-            let is_on = picked.shell.contains(prog);
+        for (i, prog) in picked.shell.iter().enumerate() {
             col = col.child(checkbox(
-                format!("scope-shell-{i}"),
+                format!("scope-shell-on-{i}"),
                 format!("运行 {prog}"),
-                Some("模型建议".into()),
-                is_on,
-                Pick::Shell(p),
+                None,
+                true,
+                Pick::Shell(prog.clone()),
             ));
         }
-        if suggested.network {
-            let is_on = picked.network;
+        if picked.network {
             col = col.child(checkbox(
-                "scope-network".into(),
+                "scope-network-on".into(),
                 "访问网络".into(),
-                Some("模型建议".into()),
-                is_on,
+                None,
+                true,
                 Pick::Network,
             ));
         }
 
-        col.child(
-            div()
-                .text_xs()
-                .text_color(if self.auto_scope.is_empty() {
-                    rgb(palette().text_muted)
-                } else {
-                    rgb(palette().brand)
-                })
-                .child(if self.auto_scope.is_empty() {
-                    "一项都没勾 = 只能看，不能改。".to_string()
-                } else {
-                    "只在这个范围内放行，超出的照旧拒绝。".to_string()
-                }),
-        )
-        .into_any_element()
+        // 模型建议但还没勾的
+        for (i, path) in suggested
+            .write
+            .iter()
+            .filter(|p| !picked.write.contains(p))
+            .enumerate()
+        {
+            col = col.child(checkbox(
+                format!("scope-write-sug-{i}"),
+                format!("写 {path}"),
+                Some("模型建议".into()),
+                false,
+                Pick::Write(path.clone()),
+            ));
+        }
+        for (i, prog) in suggested
+            .shell
+            .iter()
+            .filter(|p| !picked.shell.contains(p))
+            .enumerate()
+        {
+            col = col.child(checkbox(
+                format!("scope-shell-sug-{i}"),
+                format!("运行 {prog}"),
+                Some("模型建议".into()),
+                false,
+                Pick::Shell(prog.clone()),
+            ));
+        }
+        if suggested.network && !picked.network {
+            col = col.child(checkbox(
+                "scope-network-sug".into(),
+                "访问网络".into(),
+                Some("模型建议".into()),
+                false,
+                Pick::Network,
+            ));
+        }
+
+        // 手工添加：不用自然语言解析也能给权限。
+        //
+        // 之前这里只在"模型建议了点什么"时才出现，手填的任务永远加不上
+        // 权限 —— 等于这条路只对解析出来的任务开放
+        let add =
+            |label: &'static str, id: &'static str, as_write: bool, cx: &mut Context<Self>| {
+                Button::new(id).compact().label(label).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        let raw = this.auto_scope_input.read(cx).value().trim().to_string();
+                        if raw.is_empty() {
+                            return;
+                        }
+                        if as_write {
+                            if !this.auto_scope.write.contains(&raw) {
+                                this.auto_scope.write.push(raw);
+                            }
+                        } else if !this.auto_scope.shell.contains(&raw) {
+                            this.auto_scope.shell.push(raw);
+                        }
+                        this.auto_scope_input
+                            .update(cx, |st, cx| st.set_value("", window, cx));
+                        cx.notify();
+                    },
+                ))
+            };
+
+        col = col
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.auto_scope_input)))
+                    .child(add("＋ 允许写这个路径", "scope-add-write", true, cx))
+                    .child(add("＋ 允许运行这个命令", "scope-add-shell", false, cx)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette().text_dim))
+                    .child("路径支持 glob（~/Downloads/**）；命令只填程序名，不带参数。"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if self.auto_scope.is_empty() {
+                        rgb(palette().text_muted)
+                    } else {
+                        rgb(palette().brand)
+                    })
+                    .child(if self.auto_scope.is_empty() {
+                        "一项都没勾 = 只能看，不能改。"
+                    } else {
+                        "只在这个范围内放行，超出的照旧拒绝。"
+                    }),
+            );
+
+        col.into_any_element()
     }
 
     /// 把自然语言丢给模型解析，然后填进表单。
@@ -4915,6 +4987,8 @@ impl ChatView {
         // 以为"再点一次解析"能接着改
         self.auto_nl
             .update(cx, |st, cx| st.set_value("", window, cx));
+        self.auto_scope_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
         self.auto_parsing = false;
         self.automation_draft = Some(a);
         cx.notify();
@@ -4944,6 +5018,8 @@ impl ChatView {
         self.auto_scope = zex_core::scope::AutoScope::default();
         self.auto_parsing = false;
         self.auto_nl
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.auto_scope_input
             .update(cx, |st, cx| st.set_value("", window, cx));
         self.automation_draft = Some(Automation {
             id: String::new(),
