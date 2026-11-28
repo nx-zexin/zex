@@ -105,41 +105,17 @@ pub(crate) async fn tick_once(store: &Store, cmd_tx: &mpsc::Sender<UiCommand>) -
             }
         }
 
+        // 命令要在推进之前构造好：构造失败（理论上上面已经拦过）不该
+        // 把时间推掉，否则这一次执行就凭空消失了
+        let Some(cmd) = command_for(&a) else {
+            tracing::warn!(automation = %a.name, "自动任务没有绑定会话，跳过");
+            advance(store, &a, now, "skipped");
+            continue;
+        };
+
         // 先推进，再派发 —— 见文件头的说明
         advance(store, &a, now, "dispatched");
 
-        // 权限档位决定"这一轮怎么跑"：
-        //
-        // - 只读 → Plan 模式，策略层直接拒绝一切写操作（不靠审批兜底）
-        // - 有范围 → Confirm 模式 + 带上范围。范围内的操作不弹审批，
-        //   范围外的照常弹 —— 而自动任务场景下没人点，超时即拒绝，
-        //   等于"声明之外什么都不能做"
-        // - 全放行 → FullAccess。只应出现在用户显式承担风险之后
-        let (mode, scope) = match a.profile {
-            Profile::ReadOnly => (RunMode::Plan, None),
-            Profile::Full => (RunMode::FullAccess, None),
-            Profile::Scoped => {
-                let parsed =
-                    zex_core::scope::AutoScope::from_json(a.scope.as_deref().unwrap_or("{}"));
-                if parsed.is_empty() {
-                    // 声明了 scoped 却没写任何范围：退化成只读，
-                    // 而不是"什么都不拦"
-                    (RunMode::Plan, None)
-                } else {
-                    (RunMode::Confirm, Some(parsed))
-                }
-            }
-        };
-
-        let cmd = UiCommand::UserPrompt {
-            session: SessionId::from(session),
-            model: a.model.clone(),
-            mode: Some(mode),
-            thinking: None,
-            text: a.prompt.clone(),
-            attachments: Vec::new(),
-            scope,
-        };
         if cmd_tx.send(cmd).await.is_err() {
             tracing::warn!("内核通道已关闭，自动任务派发失败");
             return dispatched;
@@ -148,6 +124,46 @@ pub(crate) async fn tick_once(store: &Store, cmd_tx: &mpsc::Sender<UiCommand>) -
         tracing::info!(automation = %a.name, "已派发自动任务");
     }
     dispatched
+}
+
+/// 构造派发命令。
+///
+/// 单独一个函数是因为**有两个入口**：调度循环到点派，和用户在卡片上点
+/// 「立即运行」。两处各写一遍档位映射的话，迟早会漂成一个能写一个只能读。
+pub fn command_for(a: &Automation) -> Option<UiCommand> {
+    let session = a.session_id.clone()?;
+    let (mode, scope) = match a.profile {
+        Profile::ReadOnly => (RunMode::Plan, None),
+        Profile::Full => (RunMode::FullAccess, None),
+        Profile::Scoped => {
+            let parsed = zex_core::scope::AutoScope::from_json(a.scope.as_deref().unwrap_or("{}"));
+            if parsed.is_empty() {
+                // 声明了 scoped 却没写任何范围：退化成只读，
+                // 而不是"什么都不拦"
+                (RunMode::Plan, None)
+            } else {
+                (RunMode::Confirm, Some(parsed))
+            }
+        }
+    };
+    Some(command_for_with(a, &session, mode, scope))
+}
+
+fn command_for_with(
+    a: &Automation,
+    session: &str,
+    mode: RunMode,
+    scope: Option<zex_core::scope::AutoScope>,
+) -> UiCommand {
+    UiCommand::UserPrompt {
+        session: SessionId::from(session.to_string()),
+        model: a.model.clone(),
+        mode: Some(mode),
+        thinking: None,
+        text: a.prompt.clone(),
+        attachments: Vec::new(),
+        scope,
+    }
 }
 
 /// 把下一次触发时间推到下一个点，并记下本次结果。

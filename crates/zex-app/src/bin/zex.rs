@@ -4462,6 +4462,7 @@ impl ChatView {
         let id = a.id.clone();
         let id_for_toggle = id.clone();
         let id_for_edit = id.clone();
+        let id_for_run = id.clone();
         let id_for_delete = id.clone();
         let enabled = a.enabled;
 
@@ -4514,6 +4515,22 @@ impl ChatView {
                             )),
                     )
                     .child(div().text_xs().text_color(rgb(status.1)).child(status.0))
+                    .child(
+                        Button::new(ElementId::Name(format!("auto-run-{id}").into()))
+                            .compact()
+                            .label("立即运行")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                let Some(a) = this
+                                    .automations
+                                    .iter()
+                                    .find(|a| a.id == id_for_run)
+                                    .cloned()
+                                else {
+                                    return;
+                                };
+                                this.run_automation_now(a, cx);
+                            })),
+                    )
                     .child(
                         Button::new(ElementId::Name(format!("auto-edit-{id}").into()))
                             .compact()
@@ -4785,6 +4802,60 @@ impl ChatView {
         self.auto_scope = zex_core::scope::AutoScope::default();
         self.status = "解析完成。下面几项确认一下再保存。".into();
         cx.notify();
+    }
+
+    /// 立刻跑一次，不等下一个点。
+    ///
+    /// **不推进 `next_run_at`**：用户点的是"现在跑一下"，不是"跳过这次"。
+    /// 原定计划该什么时候跑还什么时候跑。
+    fn run_automation_now(
+        &mut self,
+        a: zex_store::automations::Automation,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = a.session_id.clone() else {
+            self.status = "这个任务没有绑定会话，跑不了".into();
+            cx.notify();
+            return;
+        };
+        // 和调度循环同一条规则：上一次还没跑完就不叠上去。
+        // 手动点也一样 —— 跑的是同一件事，堆起来只会得到重复执行
+        match self.store.session_has_pending(&session) {
+            Ok(true) => {
+                self.status = "上一次还在跑，等它结束".into();
+                cx.notify();
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.status = format!("检查会话状态失败：{e}");
+                cx.notify();
+                return;
+            }
+        }
+
+        let Some(cmd) = zex_app::scheduler::command_for(&a) else {
+            self.status = "这个任务缺少必要信息，跑不了".into();
+            cx.notify();
+            return;
+        };
+        // try_send 而不是 send：UI 线程不能为了一条命令去 await
+        if self.cmd_tx.try_send(cmd).is_err() {
+            self.status = "内核正忙，稍后再试".into();
+            cx.notify();
+            return;
+        }
+
+        // 记一笔"跑过了"，但 next_run_at 原样传回去 —— 计划不变
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let _ = self
+            .store
+            .finish_automation(&a.id, "manual", now, a.next_run_at);
+        self.status = format!("已开始执行「{}」，去工作台看进度", a.name);
+        self.reload_automations(cx);
     }
 
     /// 打开编辑：把已有任务填进表单。
