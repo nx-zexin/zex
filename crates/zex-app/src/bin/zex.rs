@@ -2141,6 +2141,7 @@ impl ChatView {
                     thinking: Some(thinking),
                     // 用户自己发的话没有预设权限范围：该问就问
                     scope: None,
+                    automation: None,
                 })
                 .await;
         })
@@ -11764,6 +11765,7 @@ fn main() {
                                 mode,
                                 thinking: None,
                                 scope: None,
+                                automation: None,
                             });
                         }
                     }

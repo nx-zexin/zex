@@ -107,6 +107,7 @@ impl AgentBridge {
             attachments: Vec::new(),
             // 扩展发起的对话不是自动任务，没有预设权限范围
             scope: None,
+            automation: None,
         };
         if self.cmd_tx.send(cmd).await.is_err() {
             self.take_pending(session);

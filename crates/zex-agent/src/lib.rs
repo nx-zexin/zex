@@ -89,6 +89,12 @@ pub struct AgentConfig {
     /// 放在 `AgentConfig` 而不是 `Agent` 的字段里：每个任务克隆一份 cfg，
     /// 所以它天然是"这一轮"的，不会漏到下一个任务上。
     pub scope: Option<zex_core::scope::AutoScope>,
+    /// 这一轮是替哪个自动任务跑的（任务名）。
+    ///
+    /// 只影响系统提示词：非空时模型会被告知"没人在看，别提问"。
+    /// 和执行权限无关（那是 `scope` 的事）—— 一个只读的自动任务同样
+    /// 不该停下来问问题。
+    pub automation: Option<String>,
     /// 审批等待时长。
     pub approval_timeout: Duration,
     /// 采样温度。None = 用服务端默认（通常是 1.0）。
@@ -124,6 +130,7 @@ impl AgentConfig {
             cwd,
             mode: Mode::Confirm,
             scope: None,
+            automation: None,
             approval_timeout: approval::DEFAULT_TIMEOUT,
             temperature: None,
             thinking: zex_llm::ThinkingEffort::Off,
@@ -1024,7 +1031,7 @@ impl Agent {
     /// 组装一次请求。
     fn build_request(&self) -> ChatRequest {
         let specs: Vec<_> = self.tools.iter().map(|t| t.spec()).collect();
-        let mut system = prompt::system_prompt(&self.cfg.cwd);
+        let mut system = prompt::system_prompt_with(&self.cfg.cwd, self.cfg.automation.as_deref());
         // 工具规则跟着实际工具集走，不写在人格里
         system.push_str(&prompt::tool_rules(&specs));
         if !self.cfg.extra_prompt.trim().is_empty() {

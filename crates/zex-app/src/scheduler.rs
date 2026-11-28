@@ -163,6 +163,8 @@ fn command_for_with(
         text: a.prompt.clone(),
         attachments: Vec::new(),
         scope,
+        // 提示词靠它判断"这一轮没人在看"
+        automation: Some(a.name.clone()),
     }
 }
 

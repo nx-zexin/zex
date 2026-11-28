@@ -475,6 +475,10 @@ pub enum UiCommand {
         text: String,
         /// 附件（图片等）。
         attachments: Vec<crate::message::ImageRef>,
+        /// 这一轮是替哪个自动任务跑的（任务名）。`None` = 普通对话。
+        ///
+        /// 只影响系统提示词：自动执行时模型要被告知"没人在看，别提问"。
+        automation: Option<String>,
         /// 自动任务声明的权限范围。`None` = 普通对话（一切照常审批）。
         ///
         /// 只对"这一轮"有效：它随请求走，不改进程状态，所以并行会话

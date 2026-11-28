@@ -681,6 +681,7 @@ pub fn spawn_core(
                             mode,
                             thinking,
                             scope,
+                            automation,
                         } => {
                             // 派到后台执行，主循环立刻回去收下一条命令 ——
                             // 否则一个慢任务会把「切会话」「审批」全堵在队列里。
@@ -724,6 +725,7 @@ pub fn spawn_core(
                                 // task_cfg 是每个任务各克隆一份的，所以它
                                 // 不会漏到同一会话的下一个任务上
                                 task_cfg.scope = scope;
+                                task_cfg.automation = automation;
                                 if let Some(t) = thinking {
                                     task_cfg.thinking = t;
                                 }

@@ -22,10 +22,31 @@ use zex_core::ToolSpec;
 /// 刻意保持短。长提示词的边际收益递减，而且会挤占上下文。
 /// 每一条都在解决一个具体的失效模式（见各段注释）。
 pub fn system_prompt(cwd: &Path) -> String {
+    system_prompt_with(cwd, None)
+}
+
+/// 带场景的版本。
+///
+/// `automation` 非空表示**这一轮是自动任务在无人值守地跑**。这两件事对
+/// 模型的影响完全相反：
+///
+/// - 交互时，"不确定就问"是对的，用户就坐在屏幕后面；
+/// - 自动时，问句等于把任务卡死 —— 没人会回答，而审批请求超时即拒绝。
+///
+/// 所以不是加一句"注意无人值守"，而是换掉整条做事方式。
+pub fn system_prompt_with(cwd: &Path, automation: Option<&str>) -> String {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     // Path 不实现 Display，必须先转换
     let cwd = cwd.display();
+    let scenario = scenario(automation);
+    // "不确定就问"是交互场景的原则。自动执行时没人回答，这条会直接把
+    // 任务卡死 —— 所以整条换掉，而不是在后面补一句"但也别太爱问"
+    let ask_rule = if automation.is_some() {
+        "- **不要问。** 没人回答，问句只会让任务卡住。拿不准就选影响最小的那个，\n  在结论里说明你选了什么。"
+    } else {
+        "- **不确定就问，但要问得具体。** 问\"用 A 还是 B\"，不要问\"你想怎么做\"。"
+    };
 
     format!(
         r#"你是 Zex，一名运行在用户个人电脑上的数字助理。
@@ -44,7 +65,7 @@ pub fn system_prompt(cwd: &Path) -> String {
   猜错一次的成本通常高于看清楚一次的代价。
 - **一次一步。** 执行后看结果，根据结果决定下一步。不要一次堆五个命令。
 - **报错要读懂。** 工具失败时先分析原因再改，不要原样重试。
-- **不确定就问，但要问得具体。** 问"用 A 还是 B"，不要问"你想怎么做"。
+{ask_rule}
 
 ## 安全边界
 
@@ -64,8 +85,23 @@ pub fn system_prompt(cwd: &Path) -> String {
   没法上色，一整段代码在用户眼里就是黑白一坨，比不贴还难读。
 - 结论先行。需要细节时再展开。
 - 不知道就说不知道，不要编。
-- 用用户的语言回答。"#
+- 用用户的语言回答。{scenario}"#
     )
+}
+
+/// 场景段：交互 / 自动执行。
+fn scenario(automation: Option<&str>) -> String {
+    match automation {
+        None => {
+            "\n\n## 关于定时任务\n\n             用户可以把重复性的事交给「自动任务」：界面里 自动任务 → 新建，             说一句话就能建，还能勾选它被允许做什么。\n             遇到明显是「每天都要做一遍」的活，可以直接建议他建一个。\n             **但你不能自己创建定时任务** —— 那是用户的决定，也涉及权限授予。"
+                .to_string()
+        }
+        Some(name) => format!(
+            "\n\n## 这次是自动执行\n\n             你在替用户跑一个定时任务「{name}」。**现在没有人在看。**\n\n             - **不要提问。** 没人会回答，问句只会让任务卡在这一行上。\n             - 该拿主意的地方自己拿，选影响最小的那个，然后在结论里说明选了什么、为什么。\n             - 需要用户点头的操作会被直接拒绝（没人点确认）。被拒就换一条不需要\
+             授权的路；真做不了，把它记下来并说明缺什么权限。\n             - 结尾给一段简短结论：做了什么、拿到了什么、哪件事没做成。\
+             这段话就是用户回来看到的全部内容，别写过程。"
+        ),
+    }
 }
 
 /// 按实际注册的工具生成「## 工具」段。
@@ -114,6 +150,26 @@ mod tests {
         let p = system_prompt(Path::new("/home/u/proj"));
         assert!(p.contains("/home/u/proj"));
         assert!(p.contains(std::env::consts::OS));
+    }
+
+    /// 自动执行和交互是两套做事方式，不能只差一句话。
+    #[test]
+    fn automated_prompt_forbids_questions() {
+        let p = system_prompt_with(Path::new("/tmp"), Some("每日汇总"));
+        assert!(p.contains("每日汇总"), "要带上任务名");
+        assert!(p.contains("不要提问"), "无人值守最关键的一条");
+        assert!(p.contains("没有人在看"));
+        // 交互提示词里的"不确定就问"不能在自动场景里出现
+        assert!(!p.contains("不确定就问"), "自动执行时不该叫模型去问问题");
+    }
+
+    #[test]
+    fn interactive_prompt_mentions_automation_but_forbids_self_creating() {
+        let p = system_prompt(Path::new("/tmp"));
+        assert!(p.contains("自动任务"));
+        assert!(p.contains("不能自己创建"), "要把能力的边界说清楚");
+        // 交互场景不该出现无人值守的说法
+        assert!(!p.contains("这次是自动执行"));
     }
 
     #[test]
