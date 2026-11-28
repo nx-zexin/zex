@@ -4263,7 +4263,17 @@ impl ChatView {
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette().text))
-                        .child("新建自动任务"),
+                        .child(
+                            if self
+                                .automation_draft
+                                .as_ref()
+                                .is_some_and(|d| !d.id.is_empty())
+                            {
+                                "编辑自动任务"
+                            } else {
+                                "新建自动任务"
+                            },
+                        ),
                 )
                 // 自然语言：说一句，下面自动填好。填完仍然可以手动改 ——
                 // 模型的理解不一定对，用户要能纠正而不是重来
@@ -4451,6 +4461,7 @@ impl ChatView {
     ) -> AnyElement {
         let id = a.id.clone();
         let id_for_toggle = id.clone();
+        let id_for_edit = id.clone();
         let id_for_delete = id.clone();
         let enabled = a.enabled;
 
@@ -4503,6 +4514,22 @@ impl ChatView {
                             )),
                     )
                     .child(div().text_xs().text_color(rgb(status.1)).child(status.0))
+                    .child(
+                        Button::new(ElementId::Name(format!("auto-edit-{id}").into()))
+                            .compact()
+                            .label("编辑")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                let Some(a) = this
+                                    .automations
+                                    .iter()
+                                    .find(|a| a.id == id_for_edit)
+                                    .cloned()
+                                else {
+                                    return;
+                                };
+                                this.edit_automation(a, window, cx);
+                            })),
+                    )
                     .child(
                         Button::new(ElementId::Name(format!("auto-toggle-{id}").into()))
                             .compact()
@@ -4760,6 +4787,67 @@ impl ChatView {
         cx.notify();
     }
 
+    /// 打开编辑：把已有任务填进表单。
+    ///
+    /// 和新建的区别只有一处 —— `draft.id` 非空，保存时走 update 而不是
+    /// insert。其余字段都从任务本身来，用户看到的就是它现在的样子。
+    fn edit_automation(
+        &mut self,
+        a: zex_store::automations::Automation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use zex_store::automations::Schedule;
+
+        self.auto_name
+            .update(cx, |st, cx| st.set_value(a.name.clone(), window, cx));
+        self.auto_prompt
+            .update(cx, |st, cx| st.set_value(a.prompt.clone(), window, cx));
+        match &a.schedule {
+            Schedule::Daily { hour, minute } => {
+                self.auto_kind = AutoKind::Daily;
+                self.auto_time.update(cx, |st, cx| {
+                    st.set_value(format!("{hour:02}:{minute:02}"), window, cx)
+                });
+            }
+            Schedule::EveryHours { hours } => {
+                self.auto_kind = AutoKind::Hours;
+                self.auto_hours
+                    .update(cx, |st, cx| st.set_value(hours.to_string(), window, cx));
+            }
+            Schedule::Weekly { hour, minute, .. } => {
+                // 界面上还没有"每周哪几天"，只能退化成每天同一时刻。
+                // 保存时会被改成 Daily —— 这一点在状态栏里说明
+                self.auto_kind = AutoKind::Daily;
+                self.auto_time.update(cx, |st, cx| {
+                    st.set_value(format!("{hour:02}:{minute:02}"), window, cx)
+                });
+                self.status = "界面还不支持「每周」：保存后会变成每天同一时刻".into();
+            }
+        }
+
+        // 已有的范围回填成勾选状态；建议保持原样（它记录的是当初模型说
+        // 什么，不该被编辑动作覆盖）
+        self.auto_scope = a
+            .scope
+            .as_deref()
+            .map(zex_core::scope::AutoScope::from_json)
+            .unwrap_or_default();
+        self.auto_suggested = a
+            .suggested_scope
+            .as_deref()
+            .map(zex_core::scope::AutoScope::from_json)
+            .unwrap_or_default();
+
+        // 自然语言框清空：那是一次性的输入方式，编辑时留着只会让人
+        // 以为"再点一次解析"能接着改
+        self.auto_nl
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.auto_parsing = false;
+        self.automation_draft = Some(a);
+        cx.notify();
+    }
+
     /// 从库里重读自动任务列表。
     fn reload_automations(&mut self, cx: &mut Context<Self>) {
         match self.store.list_automations() {
@@ -4834,6 +4922,63 @@ impl ChatView {
             cx.notify();
             return;
         };
+
+        // 编辑已有任务：保留它的会话、创建时间和历史。
+        //
+        // 不复用下面那段"新建会话"的逻辑 —— 换个名字就换一个会话，
+        // 用户之前那几十次执行记录就全散在旧会话里找不着了。
+        let editing_id = self
+            .automation_draft
+            .as_ref()
+            .map(|d| d.id.clone())
+            .filter(|id| !id.is_empty());
+
+        if let Some(id) = editing_id {
+            let Some(mut a) = self.automations.iter().find(|x| x.id == id).cloned() else {
+                self.status = "这个自动任务已经不在了".into();
+                cx.notify();
+                return;
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            a.name = name;
+            a.prompt = prompt;
+            a.schedule = schedule;
+            // 节奏可能变了，下次时间必须按新节奏重算 —— 沿用旧的会让
+            // 用户改完"每天 9 点"却等到明天才生效
+            a.next_run_at = next_at.timestamp();
+            a.profile = if self.auto_scope.is_empty() {
+                Profile::ReadOnly
+            } else {
+                Profile::Scoped
+            };
+            a.scope = if self.auto_scope.is_empty() {
+                None
+            } else {
+                Some(self.auto_scope.to_json())
+            };
+            // 建议只在有解析结果时更新；纯手改的编辑不该把原来的建议抹掉
+            if !self.auto_suggested.is_empty() {
+                a.suggested_scope = Some(self.auto_suggested.to_json());
+            }
+            let _ = now;
+
+            return match self.store.update_automation(&a) {
+                Ok(()) => {
+                    self.status = "自动任务已更新".into();
+                    self.automation_draft = None;
+                    self.auto_suggested = zex_core::scope::AutoScope::default();
+                    self.auto_scope = zex_core::scope::AutoScope::default();
+                    self.reload_automations(cx);
+                }
+                Err(e) => {
+                    self.status = format!("保存失败：{e}");
+                    cx.notify();
+                }
+            };
+        }
 
         // 每个自动任务配一个专属会话：历史连续，用户能翻回去看它每次干了什么。
         // 不复用当前会话 —— 那会把用户正在聊的东西和自动执行的流水混在一起
