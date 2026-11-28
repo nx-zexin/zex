@@ -568,6 +568,13 @@ struct ChatView {
     automations: Vec<zex_store::automations::Automation>,
     /// 正在编辑的草稿；`None` 表示不在编辑态。
     automation_draft: Option<zex_store::automations::Automation>,
+    /// 右侧消息流里正在看的那个任务。
+    ///
+    /// 选中的是**任务**而不是会话：用户脑子里记的是"每天早上那个"，
+    /// 不是某个 session id。会话由 `automation.session_id` 推导。
+    automation_selected: Option<String>,
+    /// 选中任务最近一次运行的完整过程（已转成可渲染的条目）。
+    automation_msgs: Vec<MsgItem>,
     /// 新建表单：名称 / 提示词 / 每天的时刻 / 每几小时。
     auto_name: Entity<InputState>,
     auto_prompt: Entity<InputState>,
@@ -1055,6 +1062,8 @@ impl ChatView {
             hovered_mark: None,
             automations: Vec::new(),
             automation_draft: None,
+            automation_selected: None,
+            automation_msgs: Vec::new(),
             auto_name,
             auto_prompt,
             auto_time,
@@ -4193,69 +4202,128 @@ impl ChatView {
             .map(|a| a.next_run_at)
             .min();
 
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .w_full()
-            .max_w(px(CONTENT_MAX_W))
-            .mx_auto()
-            .p_8()
-            .child(
+        let mut col = div().flex().flex_col().gap_3().w_full().p_4().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(21.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette().text))
+                                .child("自动任务"),
+                        )
+                        .child(div().text_sm().text_color(rgb(palette().text_muted)).child(
+                            if self.automations.is_empty() {
+                                "让它在你不在的时候自己干活。".to_string()
+                            } else {
+                                let mut hint = format!("{enabled} 个启用");
+                                if let Some(ts) = next {
+                                    hint.push_str(&format!(" · 下次运行 {}", fmt_ts(ts)));
+                                }
+                                hint
+                            },
+                        )),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("automation-new")
+                        .primary()
+                        .label("＋ 新建")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.begin_automation_draft(window, cx);
+                        })),
+                ),
+        );
+
+        // 列表
+        if self.automations.is_empty() {
+            col = col.child(
                 div()
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap_3()
+                    .p_5()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(rgb(palette().border_soft))
+                    .bg(rgb(palette().bg_tool))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(21.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette().text))
-                                    .child("自动任务"),
-                            )
-                            .child(div().text_sm().text_color(rgb(palette().text_muted)).child(
-                                if self.automations.is_empty() {
-                                    "让它在你不在的时候自己干活。".to_string()
-                                } else {
-                                    let mut hint = format!("{enabled} 个启用");
-                                    if let Some(ts) = next {
-                                        hint.push_str(&format!(" · 下次运行 {}", fmt_ts(ts)));
-                                    }
-                                    hint
-                                },
-                            )),
+                            .text_sm()
+                            .text_color(rgb(palette().text_muted))
+                            .child("还没有自动任务。"),
                     )
-                    .child(div().flex_1())
                     .child(
-                        Button::new("automation-new")
-                            .primary()
-                            .label("＋ 新建")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.begin_automation_draft(window, cx);
-                            })),
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette().text_dim))
+                            .child("建一个之后，到点它自己会跑，你回来在「工作台」就能看到结果。"),
                     ),
             );
+        } else {
+            for a in self.automations.clone() {
+                col = col.child(self.render_automation_card(a, cx));
+            }
+        }
 
-        // 新建表单
-        if let Some(draft) = &self.automation_draft {
-            let kind = self.auto_kind;
-            let kind_btn = |k: AutoKind, label: &str, cx: &mut Context<Self>| {
-                let mut b = Button::new(ElementId::Name(format!("auto-kind-{label}").into()))
-                    .compact()
-                    .label(label);
-                b = if kind == k { b.primary() } else { b };
-                b.on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                    this.auto_kind = k;
-                    cx.notify();
-                }))
-            };
+        // 左：任务列表。宽度固定——任务名很短，给它一大片空地没有意义，
+        // 而右侧的消息流需要尽可能宽。
+        let left = div()
+            .id("automations-scroll")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(360.0))
+            .h_full()
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(rgb(palette().border_soft))
+            .child(col);
 
-            let mut form = div()
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(left)
+            .child(self.render_automation_stream(cx))
+            .into_any_element()
+    }
+
+    /// 右栏：选中任务最近一次运行的消息流。
+    ///
+    /// 自动任务的会话不进侧栏（那边是"我在跟它聊"的地方），
+    /// 它们的过程只有这里能看——所以这一栏不是装饰，是唯一的出口。
+    /// 新建 / 编辑表单。
+    ///
+    /// 它放在右栏：输入框、权限清单、计划预览都在这里，
+    /// 塞进 340px 的左栏会被挤成一列碎字。
+    fn render_automation_form(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(draft) = &self.automation_draft else {
+            return div().into_any_element();
+        };
+        let kind = self.auto_kind;
+        let kind_btn = |k: AutoKind, label: &str, cx: &mut Context<Self>| {
+            let mut b = Button::new(ElementId::Name(format!("auto-kind-{label}").into()))
+                .compact()
+                .label(label);
+            b = if kind == k { b.primary() } else { b };
+            b.on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                this.auto_kind = k;
+                cx.notify();
+            }))
+        };
+
+        let mut form =
+            div()
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -4401,61 +4469,146 @@ impl ChatView {
                         ),
                 );
 
-            // 计划预览：让用户在保存前就看到"下一次什么时候跑"
-            if let Some(s) = schedule_from_form(
-                kind,
-                self.auto_time.read(cx).value().as_ref(),
-                self.auto_hours.read(cx).value().as_ref(),
-            ) {
-                if let Some(next) = s.next_fire(chrono::Local::now()) {
-                    form = form.child(div().text_xs().text_color(rgb(palette().brand)).child(
-                        format!("{} · 下一次 {}", s.describe(), next.format("%m-%d %H:%M")),
-                    ));
-                }
+        // 计划预览：让用户在保存前就看到"下一次什么时候跑"
+        if let Some(s) = schedule_from_form(
+            kind,
+            self.auto_time.read(cx).value().as_ref(),
+            self.auto_hours.read(cx).value().as_ref(),
+        ) {
+            if let Some(next) = s.next_fire(chrono::Local::now()) {
+                form = form.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().brand))
+                        .child(format!(
+                            "{} · 下一次 {}",
+                            s.describe(),
+                            next.format("%m-%d %H:%M")
+                        )),
+                );
             }
-
-            let _ = draft;
-            col = col.child(form);
         }
 
-        // 列表
-        if self.automations.is_empty() {
-            col = col.child(
+        let _ = draft;
+        form.into_any_element()
+    }
+
+    fn render_automation_stream(&self, cx: &mut Context<Self>) -> AnyElement {
+        // 表单盖住右栏：正在填的时候，右边的"看记录"是次要的
+        if self.automation_draft.is_some() {
+            return div()
+                .id("automation-form-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(720.0))
+                        .p_6()
+                        .child(self.render_automation_form(cx)),
+                )
+                .into_any_element();
+        }
+
+        let mut body = div().flex().flex_col().gap_4().w_full().p_6();
+
+        let Some(id) = self.automation_selected.clone() else {
+            return div()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .px_8()
+                .child(div().text_sm().text_color(rgb(palette().text_muted)).child(
+                    if self.automations.is_empty() {
+                        "建一个任务，它到点自己会跑。"
+                    } else {
+                        "左边选一个任务，看它每次跑的时候说了什么。"
+                    },
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_dim))
+                        .child("运行过程的会话不会混进左边的会话列表。"),
+                )
+                .into_any_element();
+        };
+
+        let task = self.automations.iter().find(|a| a.id == id).cloned();
+        let Some(task) = task else {
+            return div().flex_1().into_any_element();
+        };
+
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette().text))
+                                .child(task.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette().text_dim))
+                                .child(task.schedule.describe()),
+                        ),
+                )
+                .child(div().text_xs().text_color(rgb(palette().text_muted)).child(
+                    match (&task.last_status, task.last_run_at) {
+                        (Some(st), Some(ts)) => format!("上次运行 {} · {st}", fmt_ts(ts)),
+                        (Some(st), None) => st.clone(),
+                        _ => "还没跑过".to_string(),
+                    },
+                )),
+        );
+
+        if self.automation_msgs.is_empty() {
+            body = body.child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_5()
-                    .rounded(px(12.0))
+                    .p_4()
+                    .rounded(px(10.0))
                     .border_1()
                     .border_color(rgb(palette().border_soft))
                     .bg(rgb(palette().bg_tool))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(palette().text_muted))
-                            .child("还没有自动任务。"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(palette().text_dim))
-                            .child("建一个之后，到点它自己会跑，你回来在「工作台」就能看到结果。"),
-                    ),
+                    .text_sm()
+                    .text_color(rgb(palette().text_muted))
+                    .child(if task.session_id.is_some() {
+                        "这次运行没有留下消息。"
+                    } else {
+                        "这个任务还没跑过。到点之后，它做了什么会出现在这里。"
+                    }),
             );
         } else {
-            for a in self.automations.clone() {
-                col = col.child(self.render_automation_card(a, cx));
+            // 索引错开主对话和子智能体卡片：折叠状态按索引当 key，
+            // 撞上了就会出现"点开这个，那个也开了"。
+            for (i, m) in self.automation_msgs.iter().enumerate() {
+                body = body.child(self.render_message(m, i + 20_000, 1.0, cx));
             }
         }
 
         div()
-            .id("automations-scroll")
+            .id("automation-stream")
             .flex_1()
             .min_h(px(0.0))
-            .w_full()
+            .min_w(px(0.0))
             .overflow_y_scroll()
-            .child(col)
+            .child(body)
             .into_any_element()
     }
 
@@ -4479,6 +4632,9 @@ impl ChatView {
             Some("dispatched") => ("已派发", palette().brand),
             _ => ("还没跑过", palette().text_dim),
         };
+        // 选中的那张用品牌色描边：右侧是它，得能一眼对上是哪张。
+        let selected = self.automation_selected.as_deref() == Some(a.id.as_str());
+        let id_for_view = id.clone();
 
         div()
             .flex()
@@ -4487,17 +4643,22 @@ impl ChatView {
             .p_4()
             .rounded(px(12.0))
             .border_1()
-            .border_color(rgb(palette().border_soft))
+            .border_color(rgb(if selected {
+                palette().brand
+            } else {
+                palette().border_soft
+            }))
             .bg(rgb(palette().bg_tool))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_3()
+                    .gap_2()
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(0.0))
+                            .min_w(px(180.0))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -4521,6 +4682,14 @@ impl ChatView {
                             )),
                     )
                     .child(div().text_xs().text_color(rgb(status.1)).child(status.0))
+                    .child(
+                        Button::new(ElementId::Name(format!("auto-view-{id}").into()))
+                            .compact()
+                            .label("记录")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.select_automation(id_for_view.clone(), cx);
+                            })),
+                    )
                     .child(
                         Button::new(ElementId::Name(format!("auto-run-{id}").into()))
                             .compact()
@@ -4999,6 +5168,51 @@ impl ChatView {
         match self.store.list_automations() {
             Ok(list) => self.automations = list,
             Err(e) => self.status = format!("读取自动任务失败：{e}"),
+        }
+        // 列表变了，右侧可能还挂着一个已经删掉的任务；顺带把它的消息重读一遍，
+        // 这样刚跑完一次回来就能看到新的过程。
+        let still_there = self
+            .automation_selected
+            .as_ref()
+            .map(|id| self.automations.iter().any(|a| &a.id == id))
+            .unwrap_or(false);
+        if still_there {
+            self.reload_automation_msgs(cx);
+        } else {
+            self.automation_selected = None;
+            self.automation_msgs.clear();
+        }
+        cx.notify();
+    }
+
+    /// 选中一个任务，把它最近一次运行的会话读出来。
+    fn select_automation(&mut self, id: String, cx: &mut Context<Self>) {
+        self.automation_selected = Some(id);
+        self.reload_automation_msgs(cx);
+    }
+
+    /// 重读选中任务的运行记录。
+    fn reload_automation_msgs(&mut self, cx: &mut Context<Self>) {
+        self.automation_msgs.clear();
+        let Some(id) = self.automation_selected.clone() else {
+            cx.notify();
+            return;
+        };
+        let session_id = self
+            .automations
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.session_id.clone());
+        let Some(sid) = session_id else {
+            cx.notify();
+            return;
+        };
+        match self.store.load_messages(&zex_core::SessionId::new(sid)) {
+            Ok(rows) => {
+                let raw: Vec<zex_core::Message> = rows.into_iter().map(|m| m.message).collect();
+                self.automation_msgs = history_to_items(&raw);
+            }
+            Err(e) => self.status = format!("读取运行记录失败：{e}"),
         }
         cx.notify();
     }
