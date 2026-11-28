@@ -5179,8 +5179,10 @@ impl ChatView {
         if still_there {
             self.reload_automation_msgs(cx);
         } else {
-            self.automation_selected = None;
-            self.automation_msgs.clear();
+            // 刚进页面、或者选中的那个被删了：默认落到第一个任务上。
+            // 右栏空着只是一句提示，等于要用户多按一次才看到东西。
+            self.automation_selected = self.automations.first().map(|a| a.id.clone());
+            self.reload_automation_msgs(cx);
         }
         cx.notify();
     }
