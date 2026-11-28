@@ -118,6 +118,11 @@ impl Store {
                      WHERE id NOT IN (SELECT session_id FROM sub_agents)
                        -- 扩展面板的会话：它自己有一页界面，不必再占一行
                        AND id NOT LIKE 'ext-%'
+                       -- 自动任务的会话：它在「自动任务」页里按任务查看，
+                       -- 混进会话列表只会把用户真正在聊的那些挤下去
+                       AND id NOT IN (
+                           SELECT session_id FROM automations WHERE session_id IS NOT NULL
+                       )
                      ORDER BY updated_at DESC LIMIT ?1",
                 )
                 .map_err(|e| Error::Store(e.to_string()))?;
@@ -347,6 +352,46 @@ mod tests {
         let ses = s.create_session("old", "m", "/tmp").unwrap();
         s.rename_session(&ses.id, "new").unwrap();
         assert_eq!(s.get_session(&ses.id).unwrap().unwrap().title, "new");
+    }
+
+    /// 自动任务的会话不进侧栏：它在「自动任务」页里按任务查看。
+    /// 混进会话列表只会把用户真正在聊的那些挤下去。
+    #[test]
+    fn automation_sessions_are_hidden_from_the_list() {
+        use crate::automations::{Automation, OnMissed, Profile, Schedule};
+
+        let s = Store::in_memory().unwrap();
+        let chat = s.create_session("聊天", "m", "/tmp").unwrap();
+        let auto_sess = s.create_session("自动", "m", "/tmp").unwrap();
+
+        let a = Automation {
+            id: "a1".into(),
+            name: "自动".into(),
+            raw_input: None,
+            schedule: Schedule::Daily { hour: 9, minute: 0 },
+            prompt: "x".into(),
+            session_id: Some(auto_sess.id.to_string()),
+            model: None,
+            profile: Profile::ReadOnly,
+            scope: None,
+            suggested_scope: None,
+            on_missed: OnMissed::Skip,
+            enabled: true,
+            last_run_at: None,
+            next_run_at: 0,
+            last_status: None,
+            created_at: 0,
+        };
+        s.create_automation(&a).unwrap();
+
+        let visible = s.list_visible_sessions(20).unwrap();
+        assert!(visible.iter().any(|x| x.id == chat.id), "普通会话应该在");
+        assert!(
+            !visible.iter().any(|x| x.id == auto_sess.id),
+            "自动任务的会话不该出现在列表里"
+        );
+        // 但它仍然存在，只是不在侧栏
+        assert!(s.get_session(&auto_sess.id).unwrap().is_some());
     }
 
     #[test]
