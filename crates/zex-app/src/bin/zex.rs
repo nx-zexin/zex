@@ -10237,7 +10237,7 @@ impl ChatView {
             //
             // 工作台入口：顶栏去掉之后，首页没有别的路可走了
             .child(
-                div().px_3().pb_1().child(
+                div().px_2().pb_1().child(
                     div()
                         .w_full()
                         .h(px(34.0))
@@ -10245,8 +10245,9 @@ impl ChatView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        // 与会话行同样的内边距：两块的图标/文字才落在同一条竖线上
-                        .px_2()
+                        // 图标落在 12px：与「最近会话」标题、会话行的底色
+                        // 起点在同一条竖线上。再往里缩就会显得这两块"凹"进去
+                        .px_1()
                         .text_sm()
                         .text_color(rgb(if self.mode == ViewMode::Dashboard {
                             palette().brand
@@ -10274,7 +10275,7 @@ impl ChatView {
             // 自动任务：侧栏只放入口，不列任务 —— 任务会长，
             // 而一行里也表达不了"下次什么时候跑"
             .child(
-                div().px_3().pb_1().child(
+                div().px_2().pb_1().child(
                     div()
                         .w_full()
                         .h(px(34.0))
@@ -10282,7 +10283,7 @@ impl ChatView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .px_2()
+                        .px_1()
                         .text_sm()
                         .text_color(rgb(if self.mode == ViewMode::Automations {
                             palette().brand
