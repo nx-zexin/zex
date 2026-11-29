@@ -10245,7 +10245,8 @@ impl ChatView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .px_3()
+                        // 与会话行同样的内边距：两块的图标/文字才落在同一条竖线上
+                        .px_2()
                         .text_sm()
                         .text_color(rgb(if self.mode == ViewMode::Dashboard {
                             palette().brand
@@ -10281,7 +10282,7 @@ impl ChatView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .px_3()
+                        .px_2()
                         .text_sm()
                         .text_color(rgb(if self.mode == ViewMode::Automations {
                             palette().brand
