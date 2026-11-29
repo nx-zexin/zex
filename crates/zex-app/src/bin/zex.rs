@@ -232,6 +232,17 @@ impl<E: Element> Element for WheelCapture<E> {
         let child = self
             .child
             .prepaint(id, inspector_id, bounds, layout, window, cx);
+        // 兜底：万一布局还是给了个空矩形，就按整窗算。
+        // 空 hitbox 永远不会命中，滚轮会静默地穿透到下层 ——
+        // 这种失败不报错，只能靠这里挡一道。
+        let bounds = if bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0) {
+            Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: window.viewport_size(),
+            }
+        } else {
+            bounds
+        };
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         (child, hitbox)
     }
@@ -4666,30 +4677,24 @@ impl ChatView {
         // 就会处理滚动，普通 on_scroll 收不到。
         let on_scroll: WheelHandler =
             std::rc::Rc::new(cx.listener(|this, e: &ScrollEvent, _w, cx| {
-                let Some(v) = this.image_viewer.as_mut() else {
-                    return;
-                };
-                // 不同后端的单位不一样：精确滚动给像素，经典滚轮给行。
-                // 两个都要处理 —— 只认一种的话，在另一半设备上就是"滚了没反应"。
-                let dy = match e.delta {
-                    gpui::ScrollDelta::Pixels(p) => f32::from(p.y),
-                    gpui::ScrollDelta::Lines(l) => l.y * 40.0,
-                };
-                if dy == 0.0 {
-                    return;
+                if this.zoom_by_wheel(e) {
+                    cx.notify();
                 }
-                // 向上滚放大（dy 为正是向下滚，所以取反）
-                let factor = if dy > 0.0 { 0.92 } else { 1.08 };
-                v.zoom = v.zoomed(factor);
-                cx.notify();
             }));
 
-        let layer = div()
-            .absolute()
-            .inset_0()
-            // absolute + inset_0 在个别布局下拿不到尺寸，显式补一份：
-            // 没有尺寸就没有 hitbox，滚轮永远进不来
+        // 注意这里**没有** absolute：定位由外层容器负责。
+        // absolute 的子元素不撑开父级，被它包住的元素拿到的 bounds 是 0，
+        // hitbox 就成了空矩形 —— 监听器永远等不到事件，
+        // 滚轮直接穿到下层的信息流上。
+        let content = div()
             .size_full()
+            // 兜底：万一捕获阶段的监听没接上，冒泡这一层还能让滚轮起效。
+            // 正常路径下 capture 已经 stop，这里不会重复触发。
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, _w, cx| {
+                if this.zoom_by_wheel(e) {
+                    cx.notify();
+                }
+            }))
             .flex()
             .flex_col()
             .items_center()
@@ -4801,12 +4806,16 @@ impl ChatView {
                     ),
             );
 
-        WheelCapture {
-            id: ElementId::Name("viewer-wheel-capture".into()),
-            child: layer,
-            handler: on_scroll,
-        }
-        .into_any_element()
+        div()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .child(WheelCapture {
+                id: ElementId::Name("viewer-wheel-capture".into()),
+                child: content,
+                handler: on_scroll,
+            })
+            .into_any_element()
     }
 
     /// 右栏：选中任务最近一次运行的消息流。
@@ -5770,6 +5779,29 @@ impl ChatView {
         for src in need {
             self.ensure_image(&src, cx);
         }
+    }
+
+    /// 按滚轮方向缩放弹窗里的图。返回是否真的变了。
+    ///
+    /// 捕获路径和冒泡路径共用这一份，免得两边方向相反。
+    fn zoom_by_wheel(&mut self, e: &ScrollEvent) -> bool {
+        let Some(v) = self.image_viewer.as_mut() else {
+            return false;
+        };
+        // 不同后端的单位不一样：精确滚动给像素，经典滚轮给行。
+        // 只认一种的话，在另一半设备上就是"滚了没反应"。
+        let dy = match e.delta {
+            gpui::ScrollDelta::Pixels(p) => f32::from(p.y),
+            gpui::ScrollDelta::Lines(l) => l.y * 40.0,
+        };
+        if dy == 0.0 {
+            return false;
+        }
+        // 向上滚放大（dy 为正是向下滚）
+        let factor = if dy > 0.0 { 0.92 } else { 1.08 };
+        let before = v.zoom;
+        v.zoom = v.zoomed(factor);
+        (v.zoom - before).abs() > f32::EPSILON
     }
 
     /// 选中一个任务，把它最近一次运行的会话读出来。
