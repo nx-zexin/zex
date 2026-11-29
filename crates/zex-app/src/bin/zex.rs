@@ -11489,6 +11489,10 @@ impl Render for ChatView {
         // 两条消息之间能空出近 50px —— 一屏没几轮就滑完了。
         // 这里覆盖掉，压到 6px；真正的视觉分组靠气泡和卡片自身的外形
         .with_row_style(gpui_kit::StyleRefinement::default().pb(px(6.0)))
+        // 不要组件自带的"跳到最新"浮标：它是英文硬编码，
+        // 而且压在最后一行正文上 —— 中文界面里突然蹦出一句英文，
+        // 比省下的一次滚动值钱。回到底部靠滚轮和右侧滚动条。
+        .jump_button(false)
         .flex_1()
         .min_h(px(0.0))
         .bg(rgb(palette().bg_main));
