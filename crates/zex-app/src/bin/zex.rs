@@ -200,7 +200,7 @@ impl<E: Element> IntoElement for WheelCapture<E> {
 
 impl<E: Element> Element for WheelCapture<E> {
     type RequestLayoutState = E::RequestLayoutState;
-    type PrepaintState = (E::PrepaintState, Hitbox);
+    type PrepaintState = (E::PrepaintState, Hitbox, Bounds<Pixels>);
 
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
@@ -244,7 +244,14 @@ impl<E: Element> Element for WheelCapture<E> {
             bounds
         };
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        (child, hitbox)
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static PREPAINTED: AtomicBool = AtomicBool::new(false);
+            if !PREPAINTED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(?bounds, "wheel-capture: prepaint 首次执行");
+            }
+        }
+        (child, hitbox, bounds)
     }
 
     fn paint(
@@ -257,16 +264,34 @@ impl<E: Element> Element for WheelCapture<E> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (child_state, hitbox) = prepaint;
+        let (child_state, _hitbox, _) = prepaint;
         let handler = self.handler.clone();
-        let hitbox_id = hitbox.id;
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static PAINTED: AtomicBool = AtomicBool::new(false);
+            if !PAINTED.swap(true, Ordering::Relaxed) {
+                tracing::warn!("wheel-capture: paint 首次执行（元素在渲染树里）");
+            }
+        }
         // 只处理这一帧的滚轮。`on_mouse_event` 的监听器每帧重建，
         // 所以弹窗关掉之后就不用再收拾。
+        //
+        // 不查 hitbox：`window.on_mouse_event` 的监听器是**全局按序派发**的，
+        // 压根不看鼠标命中哪个元素（`should_handle_scroll` 是我们自己加的
+        // 过滤条件，而它一直没成立过）。弹窗铺满整个窗口，
+        // 事件能到这里就等于落在弹窗上，直接接住即可。
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Capture && hitbox_id.should_handle_scroll(window) {
-                handler(event, window, cx);
-                cx.stop_propagation();
+            if phase != DispatchPhase::Capture {
+                return;
             }
+            tracing::warn!(
+                target: "zex::wheel",
+                ?bounds,
+                delta = ?event.delta,
+                "弹窗捕获到滚轮"
+            );
+            handler(event, window, cx);
+            cx.stop_propagation();
         });
         self.child
             .paint(id, inspector_id, bounds, layout, child_state, window, cx);
@@ -3322,7 +3347,7 @@ fn label_text(text: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// 侧栏的分区标题（"工作空间""最近会话"）。
+/// 侧栏的分区标题（目前只有"最近会话"）。
 ///
 /// 11px / 600 / 灰，不参与 hover：它的作用是分段，不是可点的东西。
 fn section_label(text: &str) -> impl IntoElement {
@@ -4691,6 +4716,7 @@ impl ChatView {
             // 兜底：万一捕获阶段的监听没接上，冒泡这一层还能让滚轮起效。
             // 正常路径下 capture 已经 stop，这里不会重复触发。
             .on_scroll(cx.listener(|this, e: &ScrollEvent, _w, cx| {
+                tracing::warn!(target: "zex::wheel", delta = ?e.delta, "弹窗冒泡到滚轮");
                 if this.zoom_by_wheel(e) {
                     cx.notify();
                 }
@@ -10197,44 +10223,10 @@ impl ChatView {
                         ),
                 ),
             )
-            .child(section_label("工作空间"))
-            // 自动任务：和"工作台"并列的第二块主区域。侧栏只放入口，
-            // 不列任务 —— 任务会长，而一行里也表达不了"下次什么时候跑"
-            .child(
-                div().px_3().pb_1().child(
-                    div()
-                        .w_full()
-                        .h(px(34.0))
-                        .rounded(px(8.0))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .text_sm()
-                        .text_color(rgb(if self.mode == ViewMode::Automations {
-                            palette().brand
-                        } else {
-                            palette().text_muted
-                        }))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(palette().bg_hover)))
-                        .child(
-                            Icon::new(IconName::Clock3)
-                                .text_size(px(14.0))
-                                .text_color(rgb(palette().text_dim)),
-                        )
-                        .child("自动任务")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _window, cx| {
-                                this.mode = ViewMode::Automations;
-                                this.settings = None;
-                                this.automation_draft = None;
-                                this.reload_automations(cx);
-                            }),
-                        ),
-                ),
-            )
+            // 工作台与自动任务是两块"主区域"，直接放在一级：
+            // 它们不是"工作空间"里的子项，加一层小标题只是多一行灰字。
+            // 工作台在前 —— 它是首页，进得比配置定时任务勤。
+            //
             // 工作台入口：顶栏去掉之后，首页没有别的路可走了
             .child(
                 div().px_3().pb_1().child(
@@ -10266,6 +10258,43 @@ impl ChatView {
                                 this.mode = ViewMode::Dashboard;
                                 this.settings = None;
                                 cx.notify();
+                            }),
+                        ),
+                ),
+            )
+            // 自动任务：侧栏只放入口，不列任务 —— 任务会长，
+            // 而一行里也表达不了"下次什么时候跑"
+            .child(
+                div().px_3().pb_1().child(
+                    div()
+                        .w_full()
+                        .h(px(34.0))
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .text_sm()
+                        .text_color(rgb(if self.mode == ViewMode::Automations {
+                            palette().brand
+                        } else {
+                            palette().text_muted
+                        }))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(palette().bg_hover)))
+                        .child(
+                            Icon::new(IconName::Clock3)
+                                .text_size(px(14.0))
+                                .text_color(rgb(palette().text_dim)),
+                        )
+                        .child("自动任务")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _window, cx| {
+                                this.mode = ViewMode::Automations;
+                                this.settings = None;
+                                this.automation_draft = None;
+                                this.reload_automations(cx);
                             }),
                         ),
                 ),
