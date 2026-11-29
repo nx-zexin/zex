@@ -11489,9 +11489,11 @@ impl Render for ChatView {
         // 两条消息之间能空出近 50px —— 一屏没几轮就滑完了。
         // 这里覆盖掉，压到 6px；真正的视觉分组靠气泡和卡片自身的外形
         .with_row_style(gpui_kit::StyleRefinement::default().pb(px(6.0)))
-        // 不要组件自带的"跳到最新"浮标：它是英文硬编码，
-        // 而且压在最后一行正文上 —— 中文界面里突然蹦出一句英文，
-        // 比省下的一次滚动值钱。回到底部靠滚轮和右侧滚动条。
+        // 关掉组件自带的"跳到最新"浮标，下面自己画一个。
+        //
+        // 原因只有一个：那个浮标的 tooltip 是硬编码英文 "Jump to latest"，
+        // 而且没有关掉的入口（`with_jump_button_label` 只能换字，
+        // 换不掉那层气泡）。按钮本身有用，要留。
         .jump_button(false)
         .flex_1()
         .min_h(px(0.0))
@@ -11516,14 +11518,51 @@ impl Render for ChatView {
                 .justify_center()
                 .child(self.render_empty_state(cx))
         } else {
-            div().flex_1().min_h(px(0.0)).flex().justify_center().child(
-                div()
-                    .w_full()
-                    .max_w(px(CONTENT_MAX_W))
-                    .flex()
-                    .child(self.render_nav_rail(cx))
-                    .child(feed),
-            )
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .justify_center()
+                .child({
+                    let mut wrap = div()
+                        .w_full()
+                        .max_w(px(CONTENT_MAX_W))
+                        .flex()
+                        // 浮标要绝对定位到消息流底部中央，得有个定位参照
+                        .relative()
+                        .child(self.render_nav_rail(cx))
+                        .child(feed);
+
+                    // 只有"没贴在底部"时才浮出来 —— 一直在的话，
+                    // 它压着最后一行正文，反而碍事
+                    if !self.scroller.read(cx).is_following_tail() {
+                        wrap = wrap.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom(px(18.0))
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    Button::new("jump-to-latest")
+                                        .secondary()
+                                        .icon(IconName::ArrowDown)
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(rgb(palette().border))
+                                        .bg(rgb(palette().bg_main))
+                                        // 不加 tooltip：在中文界面里挂一句英文注释
+                                        // 比不解释更糟
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            let scroller = this.scroller.clone();
+                                            scroller.update(cx, |st, cx| st.scroll_to_end(cx));
+                                        })),
+                                ),
+                        );
+                    }
+                    wrap
+                })
         };
 
         // ─── 底部区域 ───
