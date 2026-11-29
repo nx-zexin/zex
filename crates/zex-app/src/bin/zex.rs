@@ -12779,6 +12779,38 @@ mod image_display {
     }
 
     #[test]
+    fn loads_local_file_bytes() {
+        use super::load_image_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.png");
+        // 真 PNG 文件头足够让嗅探认出格式
+        let png: [u8; 12] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        std::fs::write(&path, png).unwrap();
+
+        let bytes = load_image_bytes(&path.to_string_lossy()).unwrap();
+        assert_eq!(bytes.len(), png.len());
+        assert_eq!(sniff_image_format(&bytes), gpui_kit::ImageFormat::Png);
+    }
+
+    #[test]
+    fn missing_file_says_so() {
+        use super::load_image_bytes;
+        let e = load_image_bytes("/nope/does-not-exist.png").unwrap_err();
+        assert!(e.contains("读不到文件"), "错误信息要能看懂，实际是：{e}");
+    }
+
+    /// 真机抓一张网络图。默认不跑（要联网），需要时：
+    /// `cargo test -p zex-app downloads_remote -- --ignored`
+    #[test]
+    #[ignore]
+    fn downloads_remote_image() {
+        use super::load_image_bytes;
+        let bytes = load_image_bytes("https://www.rust-lang.org/static/images/rust-logo-blk.svg")
+            .expect("下载失败");
+        assert!(!bytes.is_empty());
+    }
+
+    #[test]
     fn zoom_is_clamped() {
         let v = ImageViewer {
             source: "x".into(),
