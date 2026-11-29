@@ -26,7 +26,7 @@ use zex_core::tool::ErasedTool;
 /// 能读、能写、能跑命令、能上网、能看剪贴板。
 /// 这已经足够完成"帮我看看这个项目怎么跑起来"这类真实任务 —— 先窄后宽。
 pub fn default_tools() -> Vec<Arc<dyn ErasedTool>> {
-    vec![
+    let mut tools: Vec<Arc<dyn ErasedTool>> = vec![
         Arc::new(fs::FsRead),
         Arc::new(fs::FsWrite),
         Arc::new(shell::Shell),
@@ -37,5 +37,12 @@ pub fn default_tools() -> Vec<Arc<dyn ErasedTool>> {
         // 读是 L0（静默），写是 L2（覆盖掉的东西找不回来）。
         Arc::new(clipboard::ClipboardRead),
         Arc::new(clipboard::ClipboardWrite),
-    ]
+    ];
+    // 联网搜索要 DeepSeek 的密钥（搜索在服务端跑，客户端只发一个查询）。
+    // 没配就不注册：一个"点了才知道用不了"的工具，比没有更糟 ——
+    // 模型会反复去试，用户看到的是一次次失败。
+    if let Some(search) = web::WebSearch::from_env() {
+        tools.push(Arc::new(search));
+    }
+    tools
 }
