@@ -46,3 +46,27 @@ pub fn default_tools() -> Vec<Arc<dyn ErasedTool>> {
     }
     tools
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 有 key 才有搜索工具：这条不变式两头都要成立，
+    /// 不然要么用户搜不了网，要么模型反复调用一个必然 401 的工具。
+    #[test]
+    fn search_present_iff_key_configured() {
+        let configured = std::env::var(crate::web::WebSearch::ENV)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let registered = default_tools()
+            .iter()
+            .any(|t| t.spec().name == "web_search");
+        assert_eq!(registered, configured);
+    }
+
+    /// 抓取是本地能力，不依赖任何密钥。
+    #[test]
+    fn fetch_is_always_present() {
+        assert!(default_tools().iter().any(|t| t.spec().name == "web_fetch"));
+    }
+}
