@@ -219,6 +219,25 @@ pub fn parse_chunk(data: &str) -> Result<Vec<StreamEvent>> {
 }
 
 /// 发起流式请求。
+/// `Off` 档要不要额外补一个"关掉思考"的字段。
+///
+/// OpenAI 兼容端点里，不发 `reasoning_effort` 就等于"不加约束"——
+/// 模型自己决定想不想。对 DeepSeek 来说这等于**默认思考**：
+/// 实测同一道题，不发参数也会花掉 161 个 reasoning token。
+/// 它认 `thinking.type = disabled`，显式写上去才真的不思考。
+///
+/// 只对 DeepSeek 这么做：别的端点未必认这个字段，
+/// 而多塞一个不认识的键有被 400 拒掉的风险。
+fn disable_thinking_if_needed(body: &mut Value, base_url: &str, effort: crate::ThinkingEffort) {
+    if effort != crate::ThinkingEffort::Off {
+        return;
+    }
+    if base_url.contains("deepseek") {
+        body["thinking"] = json!({"type": "disabled"});
+    }
+}
+
+/// 发起一次流式对话，把 SSE 片段解析成 [`StreamEvent`] 推给调用方。
 pub async fn stream_chat(
     http: &reqwest::Client,
     cfg: &ProviderConfig,
@@ -226,7 +245,8 @@ pub async fn stream_chat(
     req: ChatRequest,
 ) -> Result<ChatStream> {
     let url = cfg.endpoint("chat/completions");
-    let body = build_body(model, &req);
+    let mut body = build_body(model, &req);
+    disable_thinking_if_needed(&mut body, &cfg.base_url, req.thinking);
     let (tx, rx) = mpsc::channel::<Result<StreamEvent>>(64);
 
     // 每次重试都要重新构造请求：builder 和 body 都必须 move 进 async block，
@@ -500,6 +520,49 @@ mod thinking_body_tests {
     fn high_effort_adds_reasoning_field() {
         let b = body(ThinkingEffort::High);
         assert_eq!(b["reasoning_effort"], "high");
+    }
+
+    /// DeepSeek 在 Off 档必须显式关思考：不发参数等于"随它想"，
+    /// 实测仍会花掉上百个 reasoning token。
+    #[test]
+    fn off_sends_explicit_disable_to_deepseek() {
+        let mut body = json!({"model": "m"});
+        super::disable_thinking_if_needed(
+            &mut body,
+            "https://api.deepseek.com/v1",
+            crate::ThinkingEffort::Off,
+        );
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+    }
+
+    /// 别的端点不认识这个字段，多发一个键有被 400 拒掉的风险。
+    #[test]
+    fn off_leaves_other_endpoints_alone() {
+        let mut body = json!({"model": "m"});
+        super::disable_thinking_if_needed(
+            &mut body,
+            "https://api.openai.com/v1",
+            crate::ThinkingEffort::Off,
+        );
+        assert!(body.get("thinking").is_none());
+    }
+
+    /// 开了思考就不该再补 disabled —— 两个字段打架，端点行为不可预期。
+    #[test]
+    fn thinking_levels_never_get_the_disable_field() {
+        for effort in [
+            crate::ThinkingEffort::Low,
+            crate::ThinkingEffort::Medium,
+            crate::ThinkingEffort::High,
+        ] {
+            let mut body = json!({"model": "m"});
+            super::disable_thinking_if_needed(&mut body, "https://api.deepseek.com/v1", effort);
+            assert!(
+                body.get("thinking").is_none(),
+                "{} 档不该带 thinking 字段",
+                effort.label()
+            );
+        }
     }
 
     #[test]

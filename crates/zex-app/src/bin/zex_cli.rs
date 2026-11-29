@@ -135,7 +135,16 @@ async fn async_main() -> ExitCode {
                     eprint!("{text}");
                     let _ = std::io::stderr().flush();
                 }
-                CoreEvent::Thinking { .. } => {}
+                // 思考过程走 stderr，不混进 stdout 的最终回答里：
+                // 前者是"它怎么想的"，后者是"它说了什么"，管道下游只需要后者。
+                // 以前这里是空分支 —— headless 跑的时候，用户完全看不出
+                // 模型有没有思考、思考了什么。
+                CoreEvent::Thinking { text, .. } => {
+                    if !text.is_empty() {
+                        eprint!("\x1b[2m{text}\x1b[0m");
+                        let _ = std::io::stderr().flush();
+                    }
+                }
                 CoreEvent::ToolCallBegin {
                     name,
                     arguments,
