@@ -93,6 +93,11 @@ struct ToolStep {
     /// 写文件的 content 被压成一行空格串，shell 的命令裹在两层引号里。
     /// 这里按工具类型预先算好一份人读的形态。
     preview: Option<ToolPreview>,
+    /// `show_image` 的图片源（本地绝对路径或图片 URL）。
+    ///
+    /// 单独存一份而不是渲染时再解 `args`：这张图要异步加载、
+    /// 要能点开，随时从 JSON 里掏容易和参数格式脱节。
+    image_src: Option<String>,
 }
 
 /// 工具参数的"人话"形态。
@@ -135,6 +140,149 @@ struct ToolOutcome {
     ok: bool,
     output: String,
 }
+
+/// 信息流里一张图的加载状态。
+///
+/// 三态而不是 `Option`：失败要能说清楚为什么（链接挂了 / 不是图片），
+/// 否则用户只看到一个永远转不完的占位。
+#[derive(Clone)]
+enum ShownImage {
+    /// 正在读文件或下载。
+    Loading,
+    /// 已解码，可以直接画。
+    Ready(std::sync::Arc<gpui::Image>),
+    /// 加载失败，附带原因。
+    Failed(String),
+}
+
+/// 全屏看图。
+struct ImageViewer {
+    /// 图片源（本地绝对路径或 URL），也是缓存里的键。
+    source: String,
+    /// 缩放倍数。1.0 = 原始大小（但不超过窗口）。
+    zoom: f32,
+}
+
+impl ImageViewer {
+    /// 缩放上下限。
+    ///
+    /// 下限卡在 0.1：再小就只剩一个点，用户会以为图没加载出来。
+    /// 上限 8 倍够看清截图里的字，再往上像素就糊成方块了。
+    const MIN_ZOOM: f32 = 0.1;
+    const MAX_ZOOM: f32 = 8.0;
+
+    /// 按倍数缩放，夹在上下限之间。
+    fn zoomed(&self, factor: f32) -> f32 {
+        (self.zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
+    }
+}
+
+/// 从 `show_image` 的参数里取图片源。
+///
+/// 其它工具一律返回 `None` —— 只有这个工具的参数里 `source`
+/// 是"要展示的图片"，别的工具的同名字段不是。
+fn image_src_for(name: &str, args: &serde_json::Value) -> Option<String> {
+    if name != "show_image" {
+        return None;
+    }
+    args.get("source")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 从一串消息里收集所有要展示的图片源。
+fn collect_image_sources(items: &[MsgItem]) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in items {
+        if let MsgKind::ToolGroup { steps } = &m.kind {
+            for step in steps {
+                if let Some(src) = &step.image_src {
+                    out.push(src.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 读一张图的字节。
+///
+/// **阻塞**，必须在独立线程里调用（见 [`View::ensure_image`]）。
+fn load_image_bytes(source: &str) -> Result<Vec<u8>, String> {
+    if source.starts_with("http://") || source.starts_with("https://") {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("无法创建网络运行时: {e}"))?;
+        rt.block_on(async {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .user_agent("Mozilla/5.0 (compatible; Zex/0.1)")
+                .build()
+                .map_err(|e| format!("无法创建 HTTP 客户端: {e}"))?;
+            let resp = client
+                .get(source)
+                .send()
+                .await
+                .map_err(|e| format!("下载失败: {e}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(format!("下载失败：HTTP {status}"));
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("读取响应失败: {e}"))?;
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return Err(format!(
+                    "图片 {} MB，超过 {} MB 上限",
+                    bytes.len() / 1024 / 1024,
+                    MAX_IMAGE_BYTES / 1024 / 1024
+                ));
+            }
+            Ok(bytes.to_vec())
+        })
+    } else {
+        let meta = std::fs::metadata(source).map_err(|e| format!("读不到文件: {e}"))?;
+        if meta.len() as usize > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "文件 {} MB，超过 {} MB 上限",
+                meta.len() / 1024 / 1024,
+                MAX_IMAGE_BYTES / 1024 / 1024
+            ));
+        }
+        std::fs::read(source).map_err(|e| format!("读取失败: {e}"))
+    }
+}
+
+/// 按文件头判断图片格式。
+///
+/// 不看扩展名：`show_image` 收到的也可能是下载来的图片，
+/// 服务器给的扩展名和真实格式对不上是常事，按魔数判最稳。
+fn sniff_image_format(bytes: &[u8]) -> gpui::ImageFormat {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        gpui::ImageFormat::Png
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        gpui::ImageFormat::Jpeg
+    } else if bytes.starts_with(b"GIF8") {
+        gpui::ImageFormat::Gif
+    } else if bytes.len() > 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        gpui::ImageFormat::Webp
+    } else if bytes.starts_with(b"BM") {
+        gpui::ImageFormat::Bmp
+    } else {
+        // 兜底按 PNG 试一次：解码失败会显示成裂图，比直接拒绝好 ——
+        // 有些格式（比如 apng）魔数和 PNG 一样
+        gpui::ImageFormat::Png
+    }
+}
+
+/// 单张图片的字节上限。
+///
+/// 20MB：够放下手机拍的图和大多数截图，再大的多半是误传了原始素材，
+/// 塞进 GPUI 的纹理里会把显存吃满。
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 impl MsgItem {
     /// 这条消息在信息流里的唯一标识，用于记住「哪个工具卡被展开了」。
@@ -575,6 +723,15 @@ struct ChatView {
     automation_selected: Option<String>,
     /// 选中任务最近一次运行的完整过程（已转成可渲染的条目）。
     automation_msgs: Vec<MsgItem>,
+    /// 信息流里展示过的图片，按源串缓存。
+    ///
+    /// 缓存而不是每帧重读：一张图解码一次就够，重复解码会让滚动掉帧；
+    /// 而且远程图片重下一次就是白花流量。
+    shown_images: std::collections::HashMap<String, ShownImage>,
+    /// 正在全屏查看的图片。`None` 表示没有弹窗。
+    image_viewer: Option<ImageViewer>,
+    /// 上次扫图片时的「会话:条数」。避免每帧都遍历整个消息流。
+    image_scan_key: String,
     /// 新建表单：名称 / 提示词 / 每天的时刻 / 每几小时。
     auto_name: Entity<InputState>,
     auto_prompt: Entity<InputState>,
@@ -1064,6 +1221,9 @@ impl ChatView {
             automation_draft: None,
             automation_selected: None,
             automation_msgs: Vec::new(),
+            shown_images: std::collections::HashMap::new(),
+            image_viewer: None,
+            image_scan_key: String::new(),
             auto_name,
             auto_prompt,
             auto_time,
@@ -2535,6 +2695,7 @@ impl ChatView {
                         risk: risk.label().to_string(),
                         result: None,
                         preview: None,
+                        image_src: None,
                     },
                 );
             }
@@ -2552,6 +2713,7 @@ impl ChatView {
                                 output: brief.clone(),
                             }),
                             preview: None,
+                            image_src: None,
                         },
                     );
                 }
@@ -2749,8 +2911,13 @@ impl ChatView {
                             risk: risk.label().to_string(),
                             result: None,
                             preview: preview_for(&name, &arguments),
+                            image_src: image_src_for(&name, &arguments),
                         },
                     );
+                    // 图片工具：调用一开始就去读/下载，用户不用等结果回来才看见
+                    if let Some(src) = image_src_for(&name, &arguments) {
+                        self.ensure_image(&src, cx);
+                    }
                     self.sync_scroller(cx);
                 }
             }
@@ -2772,6 +2939,7 @@ impl ChatView {
                             risk: String::new(),
                             result: Some(ToolOutcome { ok, output: brief }),
                             preview: None,
+                            image_src: None,
                         },
                     );
                 }
@@ -3969,6 +4137,12 @@ impl ChatView {
                             step_card = step_card.child(sb);
                         }
 
+                        // 图片挂在卡片底部、折叠状态之外：
+                        // 一张图就是这一步的结果，收起来等于没展示
+                        if let Some(src) = &step.image_src {
+                            step_card = step_card.child(self.render_inline_image(src, idx, i, cx));
+                        }
+
                         body = body.child(step_card.context_menu(copy_context_menu(format!(
                                 "{}({}) → {}",
                                 step.name,
@@ -4295,6 +4469,223 @@ impl ChatView {
             .w_full()
             .child(left)
             .child(self.render_automation_stream(cx))
+            .into_any_element()
+    }
+
+    /// 工具卡片里的图片：加载中 / 失败 / 加载好三种形态。
+    ///
+    /// 加载好的图能点开全屏看 —— 缩略图只有 220px 高，
+    /// 截图里的字根本看不清，点开是唯一的读取路径。
+    fn render_inline_image(
+        &self,
+        source: &str,
+        idx: usize,
+        i: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = self.shown_images.get(source);
+        match state {
+            Some(ShownImage::Ready(img)) => {
+                let src = source.to_string();
+                div()
+                    .px_2()
+                    .pb_2()
+                    .child(
+                        gpui::img(gpui::ImageSource::Image(img.clone()))
+                            .id(ElementId::Name(format!("inline-img-{idx}-{i}").into()))
+                            .max_h(px(220.0))
+                            .max_w(px(360.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(rgb(palette().border))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.image_viewer = Some(ImageViewer {
+                                    source: src.clone(),
+                                    zoom: 1.0,
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(rgb(palette().text_dim))
+                            .child("点击查看大图"),
+                    )
+                    .into_any_element()
+            }
+            Some(ShownImage::Failed(e)) => div()
+                .px_3()
+                .pb_2()
+                .text_xs()
+                .text_color(rgb(palette().danger))
+                .child(format!("图片加载失败：{e}"))
+                .into_any_element(),
+            // 加载中或还没排到：都是"等一下就有"，不必区分
+            Some(ShownImage::Loading) | None => div()
+                .px_3()
+                .pb_2()
+                .text_xs()
+                .text_color(rgb(palette().text_dim))
+                .child("图片加载中…")
+                .into_any_element(),
+        }
+    }
+
+    /// 全屏看图弹窗。
+    ///
+    /// 盖住整个窗口而不是右侧面板：看图就是要大，
+    /// 挤在面板里和缩略图没区别。
+    fn render_image_viewer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(viewer) = &self.image_viewer else {
+            return div().into_any_element();
+        };
+        let src = viewer.source.clone();
+        let zoom = viewer.zoom;
+
+        let body = match self.shown_images.get(&src) {
+            Some(ShownImage::Ready(img)) => {
+                // 上限随缩放走：放大时允许它撑出 90% 视口，
+                // 缩小时跟着收，视觉上才是真的在缩放
+                let max_w = (1400.0 * zoom).clamp(80.0, 4000.0);
+                let max_h = (900.0 * zoom).clamp(60.0, 3000.0);
+                gpui::img(gpui::ImageSource::Image(img.clone()))
+                    .id(ElementId::Name("viewer-img".into()))
+                    .max_w(px(max_w))
+                    .max_h(px(max_h))
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .rounded(px(4.0))
+                    .into_any_element()
+            }
+            Some(ShownImage::Failed(e)) => div()
+                .text_sm()
+                .text_color(rgb(palette().danger))
+                .child(format!("图片加载失败：{e}"))
+                .into_any_element(),
+            _ => div()
+                .text_sm()
+                .text_color(rgb(palette().text_muted))
+                .child("图片加载中…")
+                .into_any_element(),
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .bg(rgb(palette().overlay).opacity(0.82))
+            // 点空白处关闭；图片本身在子层，点它不会冒到这里
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                    this.image_viewer = None;
+                    cx.notify();
+                }),
+            )
+            // 滚轮缩放：看图时手已经在滚轮上了，比去找按钮快
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, _w, cx| {
+                let Some(v) = this.image_viewer.as_mut() else {
+                    return;
+                };
+                let dy = match e.delta {
+                    gpui::ScrollDelta::Pixels(p) => f32::from(p.y),
+                    gpui::ScrollDelta::Lines(l) => l.y * 40.0,
+                };
+                if dy == 0.0 {
+                    return;
+                }
+                // 往上滚放大：dy 为正是向下滚，所以乘 -1
+                let factor = if dy > 0.0 { 0.92 } else { 1.08 };
+                v.zoom = v.zoomed(factor);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .max_w(relative(0.92))
+                    .max_h(relative(0.82))
+                    // 点图片不关闭：那是"我要仔细看"的意思
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_: &mut Self, _: &MouseDownEvent, _w, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(body),
+            )
+            .child(
+                // 工具栏：缩放比例 + 三档操作 + 关闭
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_full()
+                    .bg(rgb(palette().bg_main).opacity(0.94))
+                    .border_1()
+                    .border_color(rgb(palette().border))
+                    .child(
+                        Button::new("viewer-zoom-out")
+                            .compact()
+                            .label("－")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                if let Some(v) = this.image_viewer.as_mut() {
+                                    v.zoom = v.zoomed(0.85);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(56.0))
+                            .text_center()
+                            .text_xs()
+                            .text_color(rgb(palette().text_muted))
+                            .child(format!("{:.0}%", zoom * 100.0)),
+                    )
+                    .child(
+                        Button::new("viewer-zoom-in")
+                            .compact()
+                            .label("＋")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                if let Some(v) = this.image_viewer.as_mut() {
+                                    v.zoom = v.zoomed(1.18);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("viewer-reset")
+                            .compact()
+                            .label("还原")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                if let Some(v) = this.image_viewer.as_mut() {
+                                    v.zoom = 1.0;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("viewer-close")
+                            .ghost()
+                            .compact()
+                            .label("关闭")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.image_viewer = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -5187,6 +5578,80 @@ impl ChatView {
         cx.notify();
     }
 
+    /// 确保某张图已经加载（或正在加载）。重复调用无副作用。
+    ///
+    /// 为什么开线程而不是在 `cx.spawn` 里直接读：gpui 的 executor
+    /// 不是 tokio，在那儿 await reqwest 会 panic（连 reactor 都没有）。
+    /// 读文件和下载都放进独立线程，结果用 oneshot 送回来。
+    fn ensure_image(&mut self, source: &str, cx: &mut Context<Self>) {
+        if self.shown_images.contains_key(source) {
+            return;
+        }
+        self.shown_images
+            .insert(source.to_string(), ShownImage::Loading);
+
+        let src = source.to_string();
+        let thread_src = src.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("zex-image".into())
+            .spawn(move || {
+                let _ = tx.send(load_image_bytes(&thread_src));
+            });
+        if let Err(e) = spawned {
+            self.shown_images
+                .insert(src, ShownImage::Failed(format!("无法启动加载线程: {e}")));
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                let state = match res {
+                    Ok(Ok(bytes)) => {
+                        let format = sniff_image_format(&bytes);
+                        let id = image_id(&bytes);
+                        // 提前算好 id：同一张图重复展示时 gpui 能复用纹理
+                        ShownImage::Ready(std::sync::Arc::new(gpui::Image { id, format, bytes }))
+                    }
+                    Ok(Err(e)) => ShownImage::Failed(e),
+                    Err(_) => ShownImage::Failed("加载线程异常退出".into()),
+                };
+                this.shown_images.insert(src.clone(), state);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 扫一遍消息，把还没加载的图挂上去。
+    ///
+    /// 历史回放时工具调用是从库里读出来的，没有"事件"可挂钩子，
+    /// 所以在渲染前扫一次。只在消息条数变化时扫 —— 图片源在
+    /// 工具调用那一刻就定了，不会中途变。
+    fn sync_images(&mut self, cx: &mut Context<Self>) {
+        // 用「会话 + 条数」当扫描标记：只比条数的话，切到另一个
+        // 条数恰好相同的会话就会漏扫，那边的图永远停在加载中。
+        let key = format!("{}:{}", self.active_session, self.messages.len());
+        if self.image_scan_key == key {
+            return;
+        }
+        self.image_scan_key = key;
+
+        let mut need: Vec<String> = Vec::new();
+        for src in collect_image_sources(&self.messages)
+            .into_iter()
+            .chain(collect_image_sources(&self.automation_msgs))
+        {
+            if !self.shown_images.contains_key(&src) {
+                need.push(src);
+            }
+        }
+        for src in need {
+            self.ensure_image(&src, cx);
+        }
+    }
+
     /// 选中一个任务，把它最近一次运行的会话读出来。
     fn select_automation(&mut self, id: String, cx: &mut Context<Self>) {
         self.automation_selected = Some(id);
@@ -5215,6 +5680,10 @@ impl ChatView {
                 self.automation_msgs = history_to_items(&raw);
             }
             Err(e) => self.status = format!("读取运行记录失败：{e}"),
+        }
+        // 自动任务页的消息流走的是 automation_msgs，和主对话不是同一个列表
+        for src in collect_image_sources(&self.automation_msgs) {
+            self.ensure_image(&src, cx);
         }
         cx.notify();
     }
@@ -10797,6 +11266,9 @@ impl ChatView {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 历史回放里的图片没有事件可挂钩子，渲染前补一次
+        self.sync_images(cx);
+
         // ─── 消息流 ───
         // 交给组件库的虚拟列表：它用 FollowMode::Tail 贴住最新内容，
         // 用户往上翻时不会被强行拽回，翻回底部后自动恢复跟随。
@@ -10975,6 +11447,11 @@ impl Render for ChatView {
         // 关窗确认：压在整界面之上，挡住所有交互
         if self.confirm_close {
             root = root.child(self.render_close_confirm(cx));
+        }
+        // 看图弹窗压在正文之上、提示之下：
+        // 图要看全，但"已保存"这类提示不能被它盖住
+        if self.image_viewer.is_some() {
+            root = root.child(self.render_image_viewer(cx));
         }
         // 提示浮在最上层，但不挡交互（只占右下角一小块）
         root = root.child(self.render_toasts(cx));
@@ -11280,6 +11757,7 @@ fn tool_display_name(name: &str) -> &str {
         "shell" => "执行命令",
         "web_fetch" => "抓取网页",
         "web_search" => "搜索网页",
+        "show_image" => "展示图片",
         "control_panel" => "控制面板",
         "echo" => "回声",
         "spawn_agent" => "创建子智能体",
@@ -11471,6 +11949,7 @@ fn history_to_items(msgs: &[zex_core::Message]) -> Vec<MsgItem> {
                             risk: String::new(),
                             result: None,
                             preview: preview_for_history(&call.name, &call.arguments),
+                            image_src: image_src_for(&call.name, &call.arguments),
                         },
                     );
                 }
@@ -11492,6 +11971,7 @@ fn history_to_items(msgs: &[zex_core::Message]) -> Vec<MsgItem> {
                                 output: content.clone(),
                             }),
                             preview: None,
+                            image_src: None,
                         },
                     );
                 }
@@ -12244,5 +12724,81 @@ mod tool_preview {
                 .any(|l| l.kind == DiffKind::Removed && l.text.is_empty()),
             "被删掉的空行要出现"
         );
+    }
+}
+
+#[cfg(test)]
+mod image_display {
+    use super::{ImageViewer, image_src_for, sniff_image_format};
+
+    #[test]
+    fn only_show_image_yields_a_source() {
+        let args = serde_json::json!({"source": "/tmp/a.png"});
+        assert_eq!(
+            image_src_for("show_image", &args).as_deref(),
+            Some("/tmp/a.png")
+        );
+        // 别的工具即使参数里有 source 也不该被当成图片
+        assert!(image_src_for("web_fetch", &args).is_none());
+        assert!(image_src_for("shell", &args).is_none());
+    }
+
+    #[test]
+    fn blank_source_is_ignored() {
+        let args = serde_json::json!({"source": "   "});
+        assert!(image_src_for("show_image", &args).is_none());
+        // 参数缺字段、或者不是字符串，都不能 panic
+        assert!(image_src_for("show_image", &serde_json::json!({})).is_none());
+        assert!(image_src_for("show_image", &serde_json::json!({"source": 42})).is_none());
+    }
+
+    #[test]
+    fn sniffs_format_from_magic_bytes() {
+        use gpui_kit::ImageFormat;
+        assert_eq!(
+            sniff_image_format(&[0x89, b'P', b'N', b'G', 0x0D]),
+            ImageFormat::Png
+        );
+        assert_eq!(sniff_image_format(&[0xFF, 0xD8, 0xFF]), ImageFormat::Jpeg);
+        assert_eq!(sniff_image_format(b"GIF89a"), ImageFormat::Gif);
+        assert_eq!(
+            sniff_image_format(b"RIFF\x00\x00\x00\x00WEBPVP8"),
+            ImageFormat::Webp
+        );
+        assert_eq!(sniff_image_format(b"BM\x00\x00"), ImageFormat::Bmp);
+    }
+
+    #[test]
+    fn unknown_bytes_fall_back_to_png() {
+        // 扩展名和真实格式对不上时不该直接报错：先按 PNG 试，
+        // 解不出来显示裂图，比"无法显示"更接近用户预期
+        assert_eq!(
+            sniff_image_format(b"totally not an image"),
+            gpui_kit::ImageFormat::Png
+        );
+    }
+
+    #[test]
+    fn zoom_is_clamped() {
+        let v = ImageViewer {
+            source: "x".into(),
+            zoom: 1.0,
+        };
+        assert!((v.zoomed(2.0) - 2.0).abs() < f32::EPSILON);
+        // 连按放大到离谱也不该超过上限
+        assert!((v.zoomed(1000.0) - ImageViewer::MAX_ZOOM).abs() < f32::EPSILON);
+        // 缩到看不见同样不行
+        assert!((v.zoomed(0.0001) - ImageViewer::MIN_ZOOM).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn zoom_accumulates_from_current_value() {
+        let mut v = ImageViewer {
+            source: "x".into(),
+            zoom: 1.0,
+        };
+        v.zoom = v.zoomed(1.18);
+        v.zoom = v.zoomed(1.18);
+        assert!((v.zoom - 1.18 * 1.18).abs() < 0.001);
     }
 }

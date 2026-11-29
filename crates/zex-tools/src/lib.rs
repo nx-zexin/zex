@@ -14,6 +14,7 @@
 pub mod clipboard;
 pub mod fs;
 pub mod grep;
+pub mod image;
 pub mod shell;
 pub mod web;
 
@@ -37,6 +38,9 @@ pub fn default_tools() -> Vec<Arc<dyn ErasedTool>> {
         // 读是 L0（静默），写是 L2（覆盖掉的东西找不回来）。
         Arc::new(clipboard::ClipboardRead),
         Arc::new(clipboard::ClipboardWrite),
+        // 把图放进对话里给用户看。不需要任何密钥：
+        // 本地图直接读，远程图由界面去下载。
+        Arc::new(image::ShowImage),
     ];
     // 联网搜索要 DeepSeek 的密钥（搜索在服务端跑，客户端只发一个查询）。
     // 没配就不注册：一个"点了才知道用不了"的工具，比没有更糟 ——
