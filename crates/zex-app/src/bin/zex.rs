@@ -3713,6 +3713,21 @@ fn apply_appearance(appearance: gpui::WindowAppearance, cx: &mut gpui::App) {
         None,
         cx,
     );
+    // 组件库的弹出层（右键菜单、下拉、tooltip）读的是它自己那套主题：
+    // 纯白底、深色描边、偏方的角，摆在这套柔和配色旁边像两个产品。
+    // `popover` 只在弹出层出现，单独覆盖这几个色就够，
+    // 按钮和输入框的观感保持不动。
+    //
+    // 必须放在 `change` 之后：change 会重新加载整套配色，先改会被盖掉。
+    gpui_kit::component::Theme::update(cx, |theme| {
+        let p = palette();
+        theme.colors.popover = Hsla::from(rgb(p.bg_main));
+        theme.colors.popover_foreground = Hsla::from(rgb(p.text));
+        theme.colors.border = Hsla::from(rgb(p.border_soft));
+        theme.colors.accent = Hsla::from(rgb(p.bg_hover));
+        // 菜单自己的圆角是 `radius.min(8px)`，取 8 就能吃到和其他卡片一致的那一档
+        theme.radius = px(8.0);
+    });
     cx.refresh_windows();
 }
 
