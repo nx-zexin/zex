@@ -10139,19 +10139,27 @@ impl ChatView {
                     .text_color(rgb(color))
                     .child(s.title.clone());
 
-                if !active {
+                // 可点 = 不是当前会话，**或者**当前停在工作台/自动任务上。
+                // 后一种情况里会话确实"已选中"（侧栏还亮着），但人看的是
+                // 别的页面 —— 只按 `active` 判断的话，点它会一点反应也没有。
+                if !active || self.mode != ViewMode::Chat {
                     let id = s.id.clone();
                     let tx = self.cmd_tx.clone();
+                    let switching = !active;
                     title = title.cursor_pointer().on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _window, cx| {
-                            let _ = tx.try_send(UiCommand::SwitchSession {
-                                session: zex_core::SessionId::from(id.clone()),
-                            });
+                            // 已经是当前会话就别再发切换命令：
+                            // 那会把消息重新载入一遍，滚动位置也跟着回到顶部
+                            if switching {
+                                let _ = tx.try_send(UiCommand::SwitchSession {
+                                    session: zex_core::SessionId::from(id.clone()),
+                                });
+                                this.status = "切换中…".into();
+                            }
                             // 设置页开着的话先收起来：用户点会话就是想看对话
                             this.settings = None;
                             this.mode = ViewMode::Chat;
-                            this.status = "切换中…".into();
                             cx.notify();
                         }),
                     );
