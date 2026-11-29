@@ -177,6 +177,91 @@ impl ImageViewer {
     }
 }
 
+/// 在**捕获阶段**接管滚轮事件的包装元素。
+///
+/// 为什么需要它：消息流用的虚拟列表在 capture 阶段就处理滚动并可能
+/// 截断事件，普通 `div().on_scroll()` 走的是 bubble —— 等轮到弹窗时，
+/// 这次滚轮早被列表吃掉了。捕获阶段是自顶向下派发的，弹窗在最上层，
+/// 所以能先拿到，再把事件截住不往下传（弹窗开着时滚轮不该滚动对话）。
+type WheelHandler = std::rc::Rc<dyn Fn(&ScrollEvent, &mut Window, &mut App)>;
+
+struct WheelCapture<E> {
+    id: ElementId,
+    child: E,
+    handler: WheelHandler,
+}
+
+impl<E: Element> IntoElement for WheelCapture<E> {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl<E: Element> Element for WheelCapture<E> {
+    type RequestLayoutState = E::RequestLayoutState;
+    type PrepaintState = (E::PrepaintState, Hitbox);
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.child.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let child = self
+            .child
+            .prepaint(id, inspector_id, bounds, layout, window, cx);
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        (child, hitbox)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (child_state, hitbox) = prepaint;
+        let handler = self.handler.clone();
+        let hitbox_id = hitbox.id;
+        // 只处理这一帧的滚轮。`on_mouse_event` 的监听器每帧重建，
+        // 所以弹窗关掉之后就不用再收拾。
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture && hitbox_id.should_handle_scroll(window) {
+                handler(event, window, cx);
+                cx.stop_propagation();
+            }
+        });
+        self.child
+            .paint(id, inspector_id, bounds, layout, child_state, window, cx);
+    }
+}
+
 /// 从 `show_image` 的参数里取图片源。
 ///
 /// 其它工具一律返回 `None` —— 只有这个工具的参数里 `source`
@@ -4548,14 +4633,17 @@ impl ChatView {
 
         let body = match self.shown_images.get(&src) {
             Some(ShownImage::Ready(img)) => {
-                // 上限随缩放走：放大时允许它撑出 90% 视口，
-                // 缩小时跟着收，视觉上才是真的在缩放
-                let max_w = (1400.0 * zoom).clamp(80.0, 4000.0);
-                let max_h = (900.0 * zoom).clamp(60.0, 3000.0);
+                // 用**确定尺寸**而不是 max_*：max_* 只约束上限，
+                // 一张 300px 的小图在 100%→200% 之间根本不会变，
+                // 看起来就像"缩放没反应"。固定基准 + Contain 让
+                // 任何尺寸的图都随百分比变化。
+                // 放大到超出弹窗的部分由外层裁掉。
+                let w = (900.0 * zoom).clamp(80.0, 6000.0);
+                let h = (650.0 * zoom).clamp(60.0, 4000.0);
                 gpui::img(gpui::ImageSource::Image(img.clone()))
                     .id(ElementId::Name("viewer-img".into()))
-                    .max_w(px(max_w))
-                    .max_h(px(max_h))
+                    .w(px(w))
+                    .h(px(h))
                     .object_fit(gpui::ObjectFit::Contain)
                     .rounded(px(4.0))
                     .into_any_element()
@@ -4572,28 +4660,17 @@ impl ChatView {
                 .into_any_element(),
         };
 
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .bg(rgb(palette().overlay).opacity(0.82))
-            // 点空白处关闭；图片本身在子层，点它不会冒到这里
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                    this.image_viewer = None;
-                    cx.notify();
-                }),
-            )
-            // 滚轮缩放：看图时手已经在滚轮上了，比去找按钮快
-            .on_scroll(cx.listener(|this, e: &ScrollEvent, _w, cx| {
+        // 滚轮缩放。
+        //
+        // 走捕获阶段（见 `WheelCapture`）：消息流的虚拟列表在 bubble 之前
+        // 就会处理滚动，普通 on_scroll 收不到。
+        let on_scroll: WheelHandler =
+            std::rc::Rc::new(cx.listener(|this, e: &ScrollEvent, _w, cx| {
                 let Some(v) = this.image_viewer.as_mut() else {
                     return;
                 };
+                // 不同后端的单位不一样：精确滚动给像素，经典滚轮给行。
+                // 两个都要处理 —— 只认一种的话，在另一半设备上就是"滚了没反应"。
                 let dy = match e.delta {
                     gpui::ScrollDelta::Pixels(p) => f32::from(p.y),
                     gpui::ScrollDelta::Lines(l) => l.y * 40.0,
@@ -4601,11 +4678,40 @@ impl ChatView {
                 if dy == 0.0 {
                     return;
                 }
-                // 往上滚放大：dy 为正是向下滚，所以乘 -1
+                // 向上滚放大（dy 为正是向下滚，所以取反）
                 let factor = if dy > 0.0 { 0.92 } else { 1.08 };
                 v.zoom = v.zoomed(factor);
                 cx.notify();
-            }))
+            }));
+
+        let layer = div()
+            .absolute()
+            .inset_0()
+            // absolute + inset_0 在个别布局下拿不到尺寸，显式补一份：
+            // 没有尺寸就没有 hitbox，滚轮永远进不来
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            // 背景单独一层，**只有点它才关闭**。
+            // 以前关闭挂在整层 overlay 上，点工具栏的按钮也会冒泡上来 ——
+            // 想放大反而把弹窗关了。
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .bg(rgb(palette().overlay).opacity(0.82))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                            this.image_viewer = None;
+                            cx.notify();
+                        }),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -4613,7 +4719,9 @@ impl ChatView {
                     .justify_center()
                     .max_w(relative(0.92))
                     .max_h(relative(0.82))
-                    // 点图片不关闭：那是"我要仔细看"的意思
+                    // 图片和工具栏都是背景的兄弟层，但鼠标按下会沿命中栈
+                    // 一路派发下去。在这里截住，"看图"和"操作按钮"都不会
+                    // 被当成"点了空白"。
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_: &mut Self, _: &MouseDownEvent, _w, cx| {
@@ -4634,11 +4742,17 @@ impl ChatView {
                     .bg(rgb(palette().bg_main).opacity(0.94))
                     .border_1()
                     .border_color(rgb(palette().border))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_: &mut Self, _: &MouseDownEvent, _w, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(
                         Button::new("viewer-zoom-out")
                             .compact()
                             .label("－")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                                 if let Some(v) = this.image_viewer.as_mut() {
                                     v.zoom = v.zoomed(0.85);
                                 }
@@ -4657,7 +4771,7 @@ impl ChatView {
                         Button::new("viewer-zoom-in")
                             .compact()
                             .label("＋")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                                 if let Some(v) = this.image_viewer.as_mut() {
                                     v.zoom = v.zoomed(1.18);
                                 }
@@ -4668,7 +4782,7 @@ impl ChatView {
                         Button::new("viewer-reset")
                             .compact()
                             .label("还原")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                                 if let Some(v) = this.image_viewer.as_mut() {
                                     v.zoom = 1.0;
                                 }
@@ -4685,8 +4799,14 @@ impl ChatView {
                                 cx.notify();
                             })),
                     ),
-            )
-            .into_any_element()
+            );
+
+        WheelCapture {
+            id: ElementId::Name("viewer-wheel-capture".into()),
+            child: layer,
+            handler: on_scroll,
+        }
+        .into_any_element()
     }
 
     /// 右栏：选中任务最近一次运行的消息流。
@@ -11351,6 +11471,12 @@ impl Render for ChatView {
                 "Zex"
             })
             .on_action(cx.listener(|this, _: &InterruptTask, _window, cx| {
+                // 看图弹窗在最上层，Esc 先关它 —— 和关对话框一个直觉
+                if this.image_viewer.is_some() {
+                    this.image_viewer = None;
+                    cx.notify();
+                    return;
+                }
                 // 菜单开着时 Esc 先关菜单，不打断任务
                 if this.menu_is_open() {
                     this.slash_open = false;
