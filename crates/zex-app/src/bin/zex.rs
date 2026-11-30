@@ -796,6 +796,12 @@ struct ChatView {
     im_channels: Vec<Arc<dyn zex_im::ImChannel>>,
     /// 各渠道的连接状态，键是渠道名。
     im_status: std::collections::BTreeMap<String, zex_im::ChannelStatus>,
+    /// 见过的聊天窗口（哪怕还没绑定）。
+    ///
+    /// 设置页要靠它把"发过消息但没关联"的群列出来 —— 不然用户
+    /// 只知道机器人在某个群里不吭声，不知道是哪个群、更不知道 id。
+    /// 只存在内存里：重启后重新发一条消息就又有了。
+    im_seen_chats: std::collections::BTreeSet<String>,
     /// IM 会话映射：飞书 chat_id → 本机会话 id。
     ///
     /// 同一个聊天窗口的多轮对话要落在同一个会话里，否则上下文全断，
@@ -1396,6 +1402,7 @@ impl ChatView {
             im_channels: Vec::new(),
             im_status: std::collections::BTreeMap::new(),
             im_sessions: std::collections::BTreeMap::new(),
+            im_seen_chats: std::collections::BTreeSet::new(),
             renaming: None,
             running_tool: None,
             status: "Ready".into(),
@@ -9557,11 +9564,6 @@ impl ChatView {
         self.start_im(cfg.clone(), cx);
     }
 
-    /// 这个聊天窗口该投到哪个会话（逻辑在 [`session_for_chat`]）。
-    fn session_for_chat(&self, chat_id: &str) -> String {
-        session_for_chat(&self.im_sessions, chat_id)
-    }
-
     /// 这个会话对应哪个聊天窗口（逻辑在 [`chat_for_session`]）。
     fn chat_for_session(&self, session: &zex_core::SessionId) -> Option<String> {
         chat_for_session(&self.im_sessions, session.as_str())
@@ -9582,9 +9584,19 @@ impl ChatView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 一个聊天窗口绑一个会话：不绑的话每句话都是全新上下文，
-        // 用户得反复交代"接着刚才那个"
-        let session_id = self.session_for_chat(&msg.chat_id);
+        // 先记下来：设置页要知道"这个群存在，但还没关联"
+        self.im_seen_chats.insert(msg.chat_id.clone());
+
+        // 没有绑定就**不执行**。
+        //
+        // 以前这里会自动派生一个 `im-<chat_id>` 会话，结果是每来一个
+        // 新群，侧栏就多一条 —— 用户明说过不要这种隐式创建：
+        // 群和会话是"手工配对"的关系，配了才通，没配就提示去配。
+        let Some(session_id) = self.im_sessions.get(&msg.chat_id).cloned() else {
+            self.hint_unbound_chat(&msg);
+            cx.notify();
+            return;
+        };
 
         // 必须先落库：`tasks` 表对 `sessions` 有外键，没有这一行的话
         // 任务建不出来，而且失败是**静默的** —— 用户只会看到界面
@@ -9775,12 +9787,13 @@ impl ChatView {
             out.push((chat.clone(), title, Some(sid.clone())));
         }
 
-        for ses in self.store.list_im_sessions().unwrap_or_default() {
-            let chat = ses.id.as_str().trim_start_matches("im-").to_string();
-            if out.iter().any(|(c, _, _)| *c == chat) {
+        // 发过消息但还没绑定的群：没有它，用户在设置页根本看不到
+        // 该配哪个 —— 机器人不吭声，而列表里空空如也
+        for chat in &self.im_seen_chats {
+            if out.iter().any(|(c, _, _)| c == chat) {
                 continue;
             }
-            out.push((chat, ses.title, None));
+            out.push((chat.clone(), "（还没关联会话）".into(), None));
         }
         out
     }
@@ -9862,6 +9875,26 @@ impl ChatView {
             format!("❌ 已在电脑上拒绝：{tool}")
         };
         channel.send_text(chat_id, text);
+    }
+
+    /// 有人在一个"还没关联会话"的群里说话了：告诉他怎么关联。
+    ///
+    /// 必须回一句，否则用户看到的现象就是"机器人不理我" ——
+    /// 而真正的原因是他还没在设置里做过配对。
+    fn hint_unbound_chat(&self, msg: &zex_im::InboundMessage) {
+        let Some(channel) = self.im_channels.first().cloned() else {
+            return;
+        };
+        let name = msg.chat_name.as_deref().unwrap_or("这个聊天");
+        let text = format!(
+            "「{name}」还没有关联到任何 Zex 会话，所以我没有执行。\n\n\
+             到电脑上：设置 → 连接 → 聊天窗口，把这一行绑到一个会话：\n\
+             {}\n\n\
+             绑好之后在这里说话就会进那个会话，电脑上也能看到。",
+            msg.chat_id
+        );
+        channel.send_text(msg.chat_id.clone(), text);
+        tracing::info!(chat_id = %msg.chat_id, "收到未关联会话的群消息，已回复绑定指引");
     }
 
     /// 把 PC 上说的话同步到绑定的聊天窗口。
@@ -13134,34 +13167,17 @@ fn approval_notice(req: &ApprovalRequest) -> String {
     )
 }
 
-/// 聊天窗口 → 会话。
+/// 会话 → 聊天窗口。`None` 表示这个会话没关联任何群。
 ///
-/// 有绑定用绑定，没有就派生 `im-<chat_id>`。
-///
-/// 抽成自由函数而不是挂在 `ChatView` 上：这段逻辑是双向同步的核心，
-/// 要和界面状态解耦才测得了。
-fn session_for_chat(
-    bindings: &std::collections::BTreeMap<String, String>,
-    chat_id: &str,
-) -> String {
-    bindings
-        .get(chat_id)
-        .cloned()
-        .unwrap_or_else(|| format!("im-{chat_id}"))
-}
-
-/// 会话 → 聊天窗口。`None` 表示这不是 IM 会话。
-///
-/// 派生规则是可逆的，所以没绑定过的 `im-` 会话也能反查出 chat_id ——
-/// 重启后不用恢复任何内存状态。
+/// 只查绑定表：群和会话是手工配对的关系，没有"隐式归属"这回事。
 fn chat_for_session(
     bindings: &std::collections::BTreeMap<String, String>,
     session: &str,
 ) -> Option<String> {
-    if let Some((chat, _)) = bindings.iter().find(|(_, sid)| sid.as_str() == session) {
-        return Some(chat.clone());
-    }
-    session.strip_prefix("im-").map(str::to_string)
+    bindings
+        .iter()
+        .find(|(_, sid)| sid.as_str() == session)
+        .map(|(chat, _)| chat.clone())
 }
 
 fn last_assistant_text(rows: &[zex_store::msg::StoredMessage]) -> Option<String> {
@@ -14172,50 +14188,34 @@ mod image_display {
     }
 
     #[test]
-    fn unbound_chat_derives_its_own_session() {
-        use super::session_for_chat;
-        let none = std::collections::BTreeMap::new();
-        assert_eq!(session_for_chat(&none, "oc_abc"), "im-oc_abc");
-    }
-
-    #[test]
-    fn bound_chat_goes_to_the_chosen_session() {
-        use super::session_for_chat;
-        let mut b = std::collections::BTreeMap::new();
-        b.insert("oc_abc".to_string(), "ses_42".to_string());
-        assert_eq!(session_for_chat(&b, "oc_abc"), "ses_42");
-        // 别的群不受影响
-        assert_eq!(session_for_chat(&b, "oc_other"), "im-oc_other");
-    }
-
-    #[test]
-    fn session_maps_back_to_its_chat() {
+    fn only_bound_chats_map_to_a_session() {
         use super::chat_for_session;
         let mut b = std::collections::BTreeMap::new();
         b.insert("oc_abc".to_string(), "ses_42".to_string());
 
-        // 绑定的会话：反查得到 chat
+        // 绑定的会话反查得到群
         assert_eq!(chat_for_session(&b, "ses_42").as_deref(), Some("oc_abc"));
-        // 派生的会话：切前缀（重启后靠这条恢复，不依赖内存状态）
-        assert_eq!(chat_for_session(&b, "im-oc_xyz").as_deref(), Some("oc_xyz"));
-        // 普通会话：不是 IM 的，PC 上聊的不该发到手机
-        assert_eq!(chat_for_session(&b, "ses_normal"), None);
+        // 没绑定的会话不是 IM 会话，PC 上聊的不该发到手机
+        assert_eq!(chat_for_session(&b, "ses_other"), None);
+        // 旧的 `im-` 前缀不再被当成 IM 会话：
+        // 群和会话是手工配对的，没有隐式归属
+        assert_eq!(chat_for_session(&b, "im-oc_xyz"), None);
     }
 
     #[test]
-    fn roundtrip_holds_for_both_paths() {
-        use super::{chat_for_session, session_for_chat};
+    fn mapping_is_one_chat_to_one_session() {
+        use super::chat_for_session;
+        // 图上的形状：三个群各连一个会话
         let mut b = std::collections::BTreeMap::new();
-        b.insert("oc_b".to_string(), "ses_99".to_string());
+        b.insert("oc_1".into(), "ses_a".into());
+        b.insert("oc_2".into(), "ses_b".into());
+        b.insert("oc_3".into(), "ses_c".into());
 
-        for chat in ["oc_a", "oc_b", "oc_c"] {
-            let sid = session_for_chat(&b, chat);
-            assert_eq!(
-                chat_for_session(&b, &sid).as_deref(),
-                Some(chat),
-                "{chat} 经 {sid} 反查应该回到自己"
-            );
-        }
+        assert_eq!(chat_for_session(&b, "ses_a").as_deref(), Some("oc_1"));
+        assert_eq!(chat_for_session(&b, "ses_b").as_deref(), Some("oc_2"));
+        assert_eq!(chat_for_session(&b, "ses_c").as_deref(), Some("oc_3"));
+        // 没配对的会话不属于任何群
+        assert_eq!(chat_for_session(&b, "ses_d"), None);
     }
 
     #[test]
