@@ -171,6 +171,38 @@ impl Store {
         })
     }
 
+    /// 把一个会话的消息并进另一个，然后删掉来源会话。
+    ///
+    /// 用在"绑定"这个动作上：绑定前飞书的消息落在自动派生的
+    /// `im-<chat_id>` 里，绑定后应该归到用户选的那个会话 ——
+    /// 否则那段历史就留在侧栏上，看起来像两个群。
+    ///
+    /// 只搬消息，不搬标题：目标会话的名字是用户起的。
+    pub fn merge_session(&self, from: &SessionId, to: &SessionId) -> Result<usize> {
+        if from == to {
+            return Ok(0);
+        }
+        self.with_conn(|c| {
+            let moved = c
+                .execute(
+                    "UPDATE messages SET session_id = ?1 WHERE session_id = ?2",
+                    params![to.as_str(), from.as_str()],
+                )
+                .map_err(|e| Error::Store(format!("迁移消息失败: {e}")))?;
+            // tasks / 审计之类挂在来源会话上的记录一起清掉，
+            // 否则外键会拦住 DELETE
+            for table in ["tasks", "sub_agents"] {
+                let _ = c.execute(
+                    &format!("DELETE FROM {table} WHERE session_id = ?1"),
+                    params![from.as_str()],
+                );
+            }
+            c.execute("DELETE FROM sessions WHERE id = ?1", params![from.as_str()])
+                .map_err(|e| Error::Store(format!("删除来源会话失败: {e}")))?;
+            Ok(moved)
+        })
+    }
+
     /// 列出 IM 会话。
     ///
     /// 和 [`Self::list_visible_sessions`] 的过滤条件正好相反：那边排除
@@ -388,6 +420,44 @@ mod tests {
         let ses = s.create_session("old", "m", "/tmp").unwrap();
         s.rename_session(&ses.id, "new").unwrap();
         assert_eq!(s.get_session(&ses.id).unwrap().unwrap().title, "new");
+    }
+
+    #[test]
+    fn merging_moves_messages_and_drops_the_empty_shell() {
+        // 绑定动作靠它：绑定前飞书消息在 im-<chat>，绑定后要归到用户会话
+        let s = Store::in_memory().unwrap();
+        let target = s.create_session("我的会话", "m", "/tmp").unwrap();
+        let derived = SessionId::from("im-oc_x");
+        s.ensure_session(&derived, "飞书 · 群", "m", "/tmp")
+            .unwrap();
+        s.append_message(&derived, &zex_core::Message::user("手机上说的"), 1)
+            .unwrap();
+        s.append_message(&target.id, &zex_core::Message::user("电脑上说的"), 1)
+            .unwrap();
+
+        let moved = s.merge_session(&derived, &target.id).unwrap();
+        assert_eq!(moved, 1, "应该搬走 1 条");
+        assert!(s.get_session(&derived).unwrap().is_none(), "空壳要删掉");
+        // 目标会话的消息数变多，标题保持用户起的
+        assert_eq!(s.load_messages(&target.id).unwrap().len(), 2);
+        assert_eq!(
+            s.get_session(&target.id).unwrap().unwrap().title,
+            "我的会话",
+            "合并不能改目标会话的标题"
+        );
+        // 侧栏只剩一条
+        let visible = s.list_visible_sessions(20).unwrap();
+        assert_eq!(visible.len(), 1);
+    }
+
+    #[test]
+    fn merging_a_session_into_itself_is_a_noop() {
+        let s = Store::in_memory().unwrap();
+        let a = s.create_session("a", "m", "/tmp").unwrap();
+        s.append_message(&a.id, &zex_core::Message::user("x"), 1)
+            .unwrap();
+        assert_eq!(s.merge_session(&a.id, &a.id).unwrap(), 0);
+        assert_eq!(s.load_messages(&a.id).unwrap().len(), 1);
     }
 
     #[test]

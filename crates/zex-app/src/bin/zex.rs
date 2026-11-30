@@ -9621,24 +9621,32 @@ impl ChatView {
             self.sync_scroller(cx);
         }
 
-        let title = format!("{} · {}", msg.kind.label(), label);
-        if self
-            .store
-            .ensure_session(&sid, &title, &self.im_model(), &self.cwd)
-            .is_ok()
-        {
+        // 只有**自动派生**的会话才按群名改标题。
+        //
+        // 绑定的会话是用户自己的（可能叫"电信工会"，几百条消息），
+        // 把它改名成「飞书 · 某某群」是越权 —— 用户会发现自己起的名字
+        // 没了，侧栏还会出现两条同名项。
+        if session_id == format!("im-{}", msg.chat_id) {
+            let title = format!("{} · {}", msg.kind.label(), label);
+            let _ = self
+                .store
+                .ensure_session(&sid, &title, &self.im_model(), &self.cwd);
             // `ensure_session` 是 INSERT OR IGNORE，已存在的行标题不会变。
-            // 第一次可能没查到群名（权限没开），后来查到了就得把标题
-            // 补上 —— 否则它永远是 `飞书 · 8e8fe2`
+            // 第一次可能没查到群名（权限没开），后来查到了得补上
             if let Ok(Some(cur)) = self.store.get_session(&sid) {
                 if cur.title != title {
                     let _ = self.store.rename_session(&sid, &title);
                 }
             }
-            // 侧栏列表是缓存的：不重读的话，新出现的聊天窗口
-            // 要等下一次切会话才能看见
-            self.reload_session_list();
+        } else {
+            // 绑定的会话：只保证 `tasks` 外键那行在，标题一个字都不碰
+            let _ = self
+                .store
+                .ensure_session(&sid, "", &self.im_model(), &self.cwd);
         }
+        // 侧栏列表是缓存的：不重读的话，新出现的聊天窗口
+        // 要等下一次切会话才能看见
+        self.reload_session_list();
 
         self.dispatch_prompt_to(
             session_id,
@@ -9796,7 +9804,23 @@ impl ChatView {
             let sid = self.active_session.clone();
             cfg.bindings.insert(chat_id.to_string(), sid.clone());
             self.im_sessions.insert(chat_id.to_string(), sid.clone());
-            self.status = format!("已把这个群绑到会话「{}」", sid);
+
+            // 绑定前飞书的消息落在 `im-<chat_id>` 里，那些历史不该
+            // 留在侧栏上冒充另一个群 —— 并进来，然后把空壳删掉
+            let mut msg = format!("已把这个群绑到会话「{sid}」");
+            let derived = format!("im-{chat_id}");
+            if derived != sid {
+                let from = zex_core::SessionId::from(derived.as_str());
+                if self.store.get_session(&from).ok().flatten().is_some() {
+                    let to = zex_core::SessionId::from(sid.as_str());
+                    match self.store.merge_session(&from, &to) {
+                        Ok(n) => msg = format!("已绑到会话「{sid}」，并入 {n} 条历史消息"),
+                        Err(e) => msg = format!("绑定成功，但历史合并失败：{e}"),
+                    }
+                    self.reload_session_list();
+                }
+            }
+            self.status = msg;
         }
 
         if let Err(e) = zex_app::config::save_file_config(&file) {
