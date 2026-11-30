@@ -1,5 +1,8 @@
 //! 在**没有 tokio 运行时**的线程里建渠道并 start，验证不 panic。
 
+// 测试代码允许 unwrap/expect：断言失败就该 panic。
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 #[test]
 #[ignore = "要连飞书服务器，需手动跑：cargo test -p zex-im --test smoke -- --ignored --nocapture"]
 fn start_outside_runtime_does_not_panic() {
