@@ -118,9 +118,6 @@ impl Store {
                      WHERE id NOT IN (SELECT session_id FROM sub_agents)
                        -- 扩展面板的会话：它自己有一页界面，不必再占一行
                        AND id NOT LIKE 'ext-%'
-                       -- IM 会话：入口在手机/聊天软件那边。侧栏是
-                       -- 「我在电脑前聊的那些」，混进来只会把真正在聊的挤下去
-                       AND id NOT LIKE 'im-%'
                        -- 自动任务的会话：它在「自动任务」页里按任务查看，
                        -- 混进会话列表只会把用户真正在聊的那些挤下去
                        AND id NOT IN (
@@ -393,11 +390,10 @@ mod tests {
         assert_eq!(s.get_session(&ses.id).unwrap().unwrap().title, "new");
     }
 
-    /// IM 会话不进侧栏：入口在手机那边。
     #[test]
-    fn im_sessions_are_hidden_from_the_list() {
-        // IM 的会话入口在手机那边。侧栏是"我在电脑前聊的那些"，
-        // 混进来只会把真正在聊的挤下去
+    fn im_sessions_show_up_in_the_sidebar() {
+        // IM 会话要能点进去看：手机上说过的对话，人在电脑前时
+        // 也得能读到，否则"双向同步"只走了一半
         let s = Store::in_memory().unwrap();
         let chat = s.create_session("聊天", "m", "/tmp").unwrap();
         let im_sess = SessionId::from("im-oc_abc123");
@@ -407,14 +403,8 @@ mod tests {
         let visible = s.list_visible_sessions(20).unwrap();
         assert!(visible.iter().any(|x| x.id == chat.id), "普通会话应该在");
         assert!(
-            !visible.iter().any(|x| x.id == im_sess),
-            "IM 会话不该出现在侧栏"
-        );
-        // 但它必须真实存在：tasks 表对 sessions 有外键，
-        // 没有这一行的话 IM 触发的任务会静默建不出来
-        assert!(
-            s.get_session(&im_sess).unwrap().is_some(),
-            "IM 会话要落库，只是不显示"
+            visible.iter().any(|x| x.id == im_sess),
+            "IM 会话也要在列表里，不然切不过去"
         );
     }
 

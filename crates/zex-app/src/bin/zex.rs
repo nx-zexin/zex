@@ -9601,6 +9601,23 @@ impl ChatView {
             }
         };
         let sid = zex_core::SessionId::from(session_id.as_str());
+
+        // 用户正看着这个会话时，气泡要立刻出现。
+        //
+        // 不加的话现象很怪：手机上说了句话，PC 上什么都没有，
+        // 几秒后模型回答突然冒出来 —— 像是"凭空在回答问题"。
+        // 不在看的时候不加：那条消息在库里，切过去自然能看到，
+        // 没必要打断用户正在读的东西。
+        if self.is_active(&sid) {
+            self.messages.push(MsgItem {
+                kind: MsgKind::User { images: Vec::new() },
+                text: msg.text.clone(),
+            });
+            self.streaming = Some(String::new());
+            self.status = format!("{} 发来一句话", msg.kind.label());
+            self.sync_scroller(cx);
+        }
+
         let title = format!("{} · {}", msg.kind.label(), label);
         if self
             .store
@@ -9615,6 +9632,9 @@ impl ChatView {
                     let _ = self.store.rename_session(&sid, &title);
                 }
             }
+            // 侧栏列表是缓存的：不重读的话，新出现的聊天窗口
+            // 要等下一次切会话才能看见
+            self.reload_session_list();
         }
 
         self.dispatch_prompt_to(
@@ -9690,6 +9710,39 @@ impl ChatView {
         // 同样不放进 gpui executor：内部会 spawn 到渠道自己的运行时，
         // 失败通过 ImEvent::Status 报回界面
         channel.send_text(chat_id, text);
+    }
+
+    /// 从库里重读侧栏会话列表。
+    ///
+    /// 平时靠内核的 `SessionSwitched` 刷新，但 IM 消息不切会话 ——
+    /// 它只是往某个会话里塞了一条。不主动刷一下，侧栏就一直看不见
+    /// 那个新出现的聊天。
+    fn reload_session_list(&mut self) {
+        let Ok(list) = self.store.list_visible_sessions(200) else {
+            return;
+        };
+        self.sessions = list
+            .into_iter()
+            .map(|s| {
+                let raw = s.id.as_str();
+                let title = if s.title.trim().is_empty() {
+                    let tail = if raw.len() > 6 {
+                        &raw[raw.len() - 6..]
+                    } else {
+                        raw
+                    };
+                    format!("会话 {tail}")
+                } else {
+                    s.title
+                };
+                SessionItem {
+                    id: raw.to_string(),
+                    title,
+                    model: s.model,
+                    mode: s.mode,
+                }
+            })
+            .collect();
     }
 
     /// 列出所有跟你打过交道的聊天窗口。
