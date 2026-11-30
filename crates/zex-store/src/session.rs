@@ -357,8 +357,7 @@ mod tests {
         assert_eq!(s.get_session(&ses.id).unwrap().unwrap().title, "new");
     }
 
-    /// 自动任务的会话不进侧栏：它在「自动任务」页里按任务查看。
-    /// 混进会话列表只会把用户真正在聊的那些挤下去。
+    /// IM 会话不进侧栏：入口在手机那边。
     #[test]
     fn im_sessions_are_hidden_from_the_list() {
         // IM 的会话入口在手机那边。侧栏是"我在电脑前聊的那些"，
@@ -383,6 +382,9 @@ mod tests {
         );
     }
 
+    /// 自动任务的会话不进侧栏：它在「自动任务」页里按任务查看。
+    /// 混进会话列表只会把用户真正在聊的那些挤下去。
+    #[test]
     fn automation_sessions_are_hidden_from_the_list() {
         use crate::automations::{Automation, OnMissed, Profile, Schedule};
 
