@@ -316,19 +316,28 @@ impl Tool for BrowserScreenshot {
 
     async fn call(&self, _cx: &dyn ToolCtx, args: ShotArgs) -> Result<ToolOutput> {
         let full = args.full_page.unwrap_or(false);
-        let b64 = with_browser!(self.hub, |b| b.screenshot(full))?;
-        let bytes =
-            base64_decode(&b64).ok_or_else(|| Error::Other("截图数据不是合法的 base64".into()))?;
+        let shot = with_browser!(self.hub, |b| b.screenshot(full))?;
+        let bytes = base64_decode(&shot.data)
+            .ok_or_else(|| Error::Other("截图数据不是合法的 base64".into()))?;
         if bytes.is_empty() {
             return Ok(ToolOutput::err("截图返回了空数据"));
         }
 
         let path = save_shot(&bytes)?;
-        Ok(ToolOutput::ok(format!(
+        let mut text = format!(
             "截图已保存并显示在对话里：{}\n用户能直接看到，不用再描述画面内容。",
             path.display()
-        ))
-        .with_meta(serde_json::json!({
+        );
+        if shot.truncated {
+            // 截短了必须说：否则模型会以为"页面就这么长"，
+            // 对着半张图讲一个不存在的结论
+            text.push_str(&format!(
+                "\n\n注意：页面总高 {}px，只截了前 {}px（再长会让图片大到打不开）。\
+                 想看后面，先滚动过去再截可视区域。",
+                shot.page_height, shot.captured_height
+            ));
+        }
+        Ok(ToolOutput::ok(text).with_meta(serde_json::json!({
             "kind": "image",
             "source": path.to_string_lossy(),
         })))

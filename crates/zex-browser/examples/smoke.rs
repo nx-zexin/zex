@@ -23,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("可交互元素 {} 个", controls.len());
 
     let shot = browser.screenshot(false).await?;
-    println!("截图 base64 长度：{}", shot.len());
+    println!("截图 base64 长度：{}", shot.data.len());
 
     Ok(())
 }

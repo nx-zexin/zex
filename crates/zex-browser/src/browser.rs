@@ -25,6 +25,29 @@ const POLL: Duration = Duration::from_millis(150);
 /// 再往上是把整个网站的导航栏和页脚反复塞进上下文。
 pub const MAX_TEXT: usize = 40_000;
 
+/// 整页截图的物理像素高度上限。
+///
+/// 这个数字不是随手定的，是**显存**倒推出来的：
+/// 一张 1962×50484 的图（维基百科一个词条的真实尺寸）在 GPU 上
+/// 要 50484 × 1962 × 4 ≈ 377MB 显存，够把集成显卡直接打满。
+///
+/// 12000px 在 2x 屏上约等于 6000 CSS px —— 六七屏，覆盖绝大多数
+/// 文章和设置页。真的更长时按上限截断并如实说明，而不是给用户
+/// 一张打不开的图。
+pub const MAX_SHOT_PX: u32 = 12_000;
+
+/// 一次整页截图的结果。
+pub struct Shot {
+    /// PNG 的 base64。
+    pub data: String,
+    /// 是否因为超过 [`MAX_SHOT_PX`] 被截短。
+    pub truncated: bool,
+    /// 页面实际内容高度（CSS px）。
+    pub page_height: u32,
+    /// 实际截下来的高度（CSS px）。
+    pub captured_height: u32,
+}
+
 /// 一个已连接的浏览器页面。
 pub struct Browser {
     cdp: Cdp,
@@ -269,20 +292,104 @@ impl Browser {
 
     /// 截一张 PNG（base64 编码，和 CDP 返回的一致）。
     ///
-    /// `full_page` 为真时连滚动区一起截（`captureBeyondViewport`）——
-    /// 长文档只看首屏等于没看。
-    pub async fn screenshot(&self, full_page: bool) -> Result<String> {
-        let v = self
-            .cdp
-            .call(
-                "Page.captureScreenshot",
-                json!({"format": "png", "captureBeyondViewport": full_page}),
+    /// `full_page` 为真时连滚动区一起截。这条路比"把
+    /// `captureBeyondViewport` 设成 true"复杂得多，原因见 [`MAX_SHOT_PX`]。
+    pub async fn screenshot(&self, full_page: bool) -> Result<Shot> {
+        if !full_page {
+            let data = self.capture(json!({})).await?;
+            return Ok(Shot {
+                data,
+                truncated: false,
+                page_height: 0,
+                captured_height: 0,
+            });
+        }
+
+        // ① 先把页面从头滚到底再滚回来。
+        //
+        // 不做这一步，`loading="lazy"` 的图根本没请求过 —— 实测一个
+        // 维基百科条目 28 张图里有 19 张是空的，截出来一堆白块。
+        self.scroll_through().await;
+
+        // ② 量内容尺寸
+        let size = self
+            .eval(
+                r#"(() => ({
+                    w: document.documentElement.scrollWidth,
+                    h: document.documentElement.scrollHeight,
+                    dpr: window.devicePixelRatio || 1
+                }))()"#,
             )
             .await?;
+        let width = size.get("w").and_then(Value::as_f64).unwrap_or(0.0);
+        let height = size.get("h").and_then(Value::as_f64).unwrap_or(0.0);
+        let dpr = size
+            .get("dpr")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0)
+            .max(1.0);
+
+        // ③ 超过上限就只截前一段，并明确告诉调用方截了多少
+        let max_css = MAX_SHOT_PX as f64 / dpr;
+        let (captured_css, truncated) = if height > max_css {
+            (max_css, true)
+        } else {
+            (height, false)
+        };
+
+        let data = self
+            .capture(json!({
+                "captureBeyondViewport": true,
+                "clip": {
+                    "x": 0, "y": 0,
+                    "width": width.max(1.0),
+                    "height": captured_css.max(1.0),
+                    // scale 用 1：这里已经是设备像素，再乘 DPR 会得到
+                    // 一张比需求大 1.5 倍的图，纯粹浪费显存
+                    "scale": 1
+                }
+            }))
+            .await?;
+
+        Ok(Shot {
+            data,
+            truncated,
+            page_height: height as u32,
+            captured_height: captured_css as u32,
+        })
+    }
+
+    /// 发一次 `Page.captureScreenshot` 并取出 base64。
+    async fn capture(&self, params: Value) -> Result<String> {
+        let mut params = params;
+        params["format"] = json!("png");
+        let v = self.cdp.call("Page.captureScreenshot", params).await?;
         v.get("data")
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| Error::Other("截图没有返回数据".into()))
+    }
+
+    /// 逐屏滚下去再滚回顶部，逼所有懒加载资源就位。
+    async fn scroll_through(&self) {
+        let script = r#"(() => {
+            return (async () => {
+                const step = Math.max(200, window.innerHeight * 0.9);
+                const total = document.documentElement.scrollHeight;
+                for (let y = 0; y < total; y += step) {
+                    window.scrollTo(0, y);
+                    // 给 IntersectionObserver 一帧的时间去触发请求
+                    await new Promise(r => setTimeout(r, 80));
+                }
+                window.scrollTo(0, 0);
+                await new Promise(r => setTimeout(r, 120));
+                return true;
+            })();
+        })()"#;
+        // 失败不致命：滚不动（页面自己接管了滚动）也还能截，只是可能有空白图
+        if let Err(e) = self.eval(script).await {
+            tracing::warn!(error = %e, "预滚动失败，整页截图可能缺少懒加载内容");
+        }
     }
 
     /// 页面上可以点的东西（给模型看的"导航图"）。
