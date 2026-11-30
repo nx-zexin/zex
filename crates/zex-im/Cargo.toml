@@ -10,7 +10,6 @@ authors.workspace = true
 
 [dependencies]
 
-async-trait.workspace = true
 futures.workspace = true
 prost.workspace = true
 reqwest.workspace = true

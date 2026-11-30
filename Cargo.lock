@@ -10900,7 +10900,6 @@ dependencies = [
 name = "zex-im"
 version = "0.1.2"
 dependencies = [
- "async-trait",
  "futures",
  "prost",
  "reqwest",

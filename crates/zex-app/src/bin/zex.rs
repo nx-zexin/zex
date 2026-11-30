@@ -3235,7 +3235,7 @@ impl ChatView {
                 // IM 发起的会话几乎总是"后台"的：用户正在电脑前看别的
                 // 东西，话是从手机上说的。结果得回给手机
                 if self.is_im_session(&session) {
-                    self.reply_to_im(&session, cx);
+                    self.reply_to_im(&session);
                 }
                 if !self.is_active(&session) {
                     // 后台会话跑完只是刷新待办，不动当前视图 ——
@@ -9479,12 +9479,9 @@ impl ChatView {
         };
 
         let (tx, mut rx) = mpsc::channel(64);
-        let runner = channel.clone();
-        cx.spawn(async move |_this, _cx| {
-            // run 内部自己重连，这个任务活到进程结束
-            runner.run(tx).await;
-        })
-        .detach();
+        // 同步启动：渠道自己管 tokio 运行时。这里绝不能套 cx.spawn ——
+        // gpui 的 executor 里没有 tokio reactor，建网络客户端会直接 panic
+        channel.clone().start(tx);
 
         self.im_channels = vec![channel];
         self.im_status.clear();
@@ -9599,7 +9596,7 @@ impl ChatView {
     ///
     /// 只在 IM 发起的那一轮结束时调用。界面上选中的会话和它没关系 ——
     /// 手机发来的任务在后台跑，用户可能正在看别的对话。
-    fn reply_to_im(&mut self, session: &zex_core::SessionId, cx: &mut Context<Self>) {
+    fn reply_to_im(&mut self, session: &zex_core::SessionId) {
         // 反查这个会话是哪个聊天窗口来的
         let Some(chat_id) = self
             .im_sessions
@@ -9622,12 +9619,9 @@ impl ChatView {
             return;
         };
 
-        cx.spawn(async move |_this, _cx| {
-            if let Err(e) = channel.send_text(&chat_id, None, &text).await {
-                tracing::warn!(error = %e, "回发到 IM 失败");
-            }
-        })
-        .detach();
+        // 同样不放进 gpui executor：内部会 spawn 到渠道自己的运行时，
+        // 失败通过 ImEvent::Status 报回界面
+        channel.send_text(chat_id, text);
     }
 
     /// 这个会话是不是 IM 发起的那一轮。

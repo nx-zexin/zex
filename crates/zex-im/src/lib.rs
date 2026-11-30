@@ -31,7 +31,6 @@ pub mod feishu;
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -131,7 +130,6 @@ pub enum ImEvent {
 ///
 /// 实现者负责：把平台的入站事件转成 [`ImEvent`]、把文本发出去、
 /// 断线自己重连。上层只做「消息进内核 / 内核结果出渠道」。
-#[async_trait]
 pub trait ImChannel: Send + Sync {
     /// 渠道实例名（配置里那份的名字）。
     fn name(&self) -> &str;
@@ -142,17 +140,34 @@ pub trait ImChannel: Send + Sync {
     /// 有什么能力。
     fn capabilities(&self) -> Capabilities;
 
-    /// 跑起来，直到 `stop` 或进程结束。
+    /// 跑起来。**同步返回**，内部自己起运行时。
+    ///
+    /// # 为什么不是 `async fn`
+    ///
+    /// 这个 trait 的实现要创建 `reqwest::Client`，而它必须在 tokio 上下文里
+    /// 初始化。调用方是 gpui 世界（smol executor）—— 在那里 poll 一个
+    /// async fn 会直接 panic：
+    ///
+    /// ```text
+    /// there is no reactor running, must be called from the context of a Tokio 1.x runtime
+    /// ```
+    ///
+    /// 所以运行时由**实现自己持有**，调用方只管 fire-and-forget。
+    /// 这条约束是踩过一次崩溃之后写下的，别改回 async。
     ///
     /// 实现里必须自己处理重连 —— 上层不重建渠道实例。
     /// 连接状态通过 `events` 推 [`ImEvent::Status`]，上层据此显示。
-    async fn run(self: Arc<Self>, events: mpsc::Sender<ImEvent>);
+    fn start(self: Arc<Self>, events: mpsc::Sender<ImEvent>);
 
-    /// 发一条文本。
+    /// 发一条文本。不阻塞调用线程。
+    ///
+    /// 取 `Arc<Self>` 而不是 `&self`：要把发送任务扔进自己的运行时，
+    /// 需要 `'static` 的所有权。失败通过 `events` 推 [`ImEvent::Status`]
+    /// 报出来 —— 只在日志里记一笔的话，用户看到的就是"机器人不吭声"。
     ///
     /// 太长时由实现自己切段（按 [`Capabilities::max_text`]）——
     /// 上层不该关心某个平台单条能发多少字。
-    async fn send_text(&self, chat_id: &str, thread: Option<&str>, text: &str) -> Result<()>;
+    fn send_text(self: Arc<Self>, chat_id: String, text: String);
 }
 
 /// 渠道配置。每个平台一个变体。
@@ -219,6 +234,24 @@ mod tests {
         assert!(json.contains("\"kind\":\"feishu\""), "要带种类标签：{json}");
         let back: ChannelConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn building_outside_a_tokio_runtime_works() {
+        // 回归：在 gpui 线程里建渠道曾经直接崩溃 ——
+        // "there is no reactor running"。reqwest 客户端必须在 tokio
+        // 上下文里初始化，而界面线程没有。
+        //
+        // cargo test 的测试线程天然没有运行时，正好复现这个场景：
+        // 实现一旦开始依赖调用方的执行器，这个测试立刻 panic
+        let cfg = ChannelConfig::Feishu(feishu::FeishuConfig {
+            app_id: "cli_x".into(),
+            app_secret: "s".into(),
+            ..Default::default()
+        });
+        let ch = build(&cfg).expect("建渠道不该依赖调用方有没有运行时");
+        assert_eq!(ch.name(), "cli_x");
+        assert_eq!(ch.kind(), ChannelKind::Feishu);
     }
 
     #[test]

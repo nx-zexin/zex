@@ -21,7 +21,6 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
@@ -98,6 +97,48 @@ impl FeishuConfig {
     }
 }
 
+/// 渠道专用的 tokio 运行时。
+///
+/// 不跟内核共用一个：内核那个 runtime 的 handle 没有暴露到 UI 层，
+/// 而渠道**必须**有自己的 tokio 上下文才能建 `reqwest::Client`。
+///
+/// 用全局 + `OnceLock` 而不是让每个渠道各持一个 `Runtime`：
+/// `Runtime` 在 drop 时会阻塞等待所有任务结束，而长连接任务永远不会
+/// 自己结束 —— 退出时就会卡死。全局的活到进程结束，由操作系统回收。
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("zex-im")
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => panic!("无法创建 IM 运行时：{e}"),
+        }
+    })
+}
+
+/// 建 HTTP 客户端。
+///
+/// `reqwest::Client` 必须在 tokio 上下文里初始化 —— 这是那个崩溃的根源。
+/// 但反过来，**已经在** tokio 上下文里时不能再 `block_on`（会报
+/// "Cannot start a runtime from within a runtime"），所以两条路都要走通。
+fn build_http() -> Result<reqwest::Client> {
+    let make = || {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+    };
+    let built = if tokio::runtime::Handle::try_current().is_ok() {
+        make()
+    } else {
+        runtime().block_on(async { make() })
+    };
+    built.map_err(|e| Error::Transport(format!("无法创建 HTTP 客户端：{e}")))
+}
+
 /// 飞书渠道。
 pub struct FeishuChannel {
     cfg: FeishuConfig,
@@ -106,6 +147,8 @@ pub struct FeishuChannel {
     token: Mutex<Option<(String, Instant)>>,
     /// 已经处理过的事件 id，用来挡重推。
     seen: Mutex<VecDeque<String>>,
+    /// 事件通道。`start` 时填上，发消息失败要往这里报。
+    events: Mutex<Option<mpsc::Sender<ImEvent>>>,
 }
 
 /// 记住多少条事件 id 用来去重。
@@ -135,15 +178,13 @@ impl FeishuChannel {
     /// 新建。配置不完整会直接报错，而不是等到连的时候才发现。
     pub fn new(cfg: FeishuConfig) -> Result<Self> {
         cfg.validate()?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| Error::Transport(format!("无法创建 HTTP 客户端：{e}")))?;
+        let http = build_http()?;
         Ok(FeishuChannel {
             cfg,
             http,
             token: Mutex::new(None),
             seen: Mutex::new(VecDeque::new()),
+            events: Mutex::new(None),
         })
     }
 
@@ -369,7 +410,6 @@ impl FeishuChannel {
     }
 }
 
-#[async_trait]
 impl ImChannel for FeishuChannel {
     fn name(&self) -> &str {
         &self.cfg.app_id
@@ -392,7 +432,35 @@ impl ImChannel for FeishuChannel {
         }
     }
 
-    async fn run(self: Arc<Self>, events: mpsc::Sender<ImEvent>) {
+    fn start(self: Arc<Self>, events: mpsc::Sender<ImEvent>) {
+        // 记下事件通道：发消息失败要往上报，否则用户只觉得"机器人不吭声"
+        *lock(&self.events) = Some(events.clone());
+        runtime().spawn(async move {
+            self.run_loop(events).await;
+        });
+    }
+
+    fn send_text(self: Arc<Self>, chat_id: String, text: String) {
+        runtime().spawn(async move {
+            if let Err(e) = self.send_chunked(&chat_id, &text).await {
+                tracing::warn!(error = %e, "发消息失败");
+                let st = crate::ChannelStatus {
+                    channel: self.cfg.app_id.clone(),
+                    online: !matches!(e, Error::Transport(_)),
+                    detail: format!("发消息失败：{e}"),
+                };
+                let sender = lock(&self.events).clone();
+                if let Some(tx) = sender {
+                    let _ = tx.send(ImEvent::Status(st)).await;
+                }
+            }
+        });
+    }
+}
+
+impl FeishuChannel {
+    /// 长连接主循环，自带重连退避。
+    async fn run_loop(self: Arc<Self>, events: mpsc::Sender<ImEvent>) {
         let mut backoff = 1u64;
         loop {
             let status = |online: bool, detail: String| {
@@ -424,7 +492,8 @@ impl ImChannel for FeishuChannel {
         }
     }
 
-    async fn send_text(&self, chat_id: &str, _thread: Option<&str>, text: &str) -> Result<()> {
+    /// 按平台的单条上限切段后逐条发出去。
+    async fn send_chunked(&self, chat_id: &str, text: &str) -> Result<()> {
         // 超长就切段：飞书会直接拒掉超限的整条消息，
         // 用户看到的是"没反应"，很难查
         let max = self.capabilities().max_text;
