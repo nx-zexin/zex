@@ -98,6 +98,11 @@ pub struct InboundMessage {
     pub user_id: String,
     /// 发送者显示名。只用于展示，**不做鉴权**。
     pub user_name: String,
+    /// 会话的显示名（群名、对方昵称）。拿不到就是 `None`。
+    ///
+    /// 只用于展示。路由一律靠 [`InboundMessage::chat_id`] ——
+    /// 名字会改，id 不会。
+    pub chat_name: Option<String>,
     /// 消息文本。已经去掉 @机器人 的部分和首尾空白。
     pub text: String,
     /// 是不是群里发的（决定要不要 @ 才回应）。

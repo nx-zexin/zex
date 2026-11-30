@@ -174,6 +174,42 @@ impl Store {
         })
     }
 
+    /// 列出 IM 会话。
+    ///
+    /// 和 [`Self::list_visible_sessions`] 的过滤条件正好相反：那边排除
+    /// `im-%`，这里只要它。IM 会话不进侧栏，但用户得能查到
+    /// "哪个聊天对应哪个会话" —— 不然出问题时只能去翻数据库。
+    pub fn list_im_sessions(&self) -> Result<Vec<Session>> {
+        self.with_conn(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT id, title, model, cwd, created_at, updated_at, mode
+                     FROM sessions
+                     WHERE id LIKE 'im-%'
+                     ORDER BY updated_at DESC",
+                )
+                .map_err(|e| Error::Store(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(Session {
+                        id: SessionId::new(r.get::<_, String>(0)?),
+                        title: r.get(1)?,
+                        model: r.get(2)?,
+                        cwd: r.get(3)?,
+                        created_at: r.get(4)?,
+                        updated_at: r.get(5)?,
+                        mode: parse_mode(r.get::<_, String>(6)?),
+                    })
+                })
+                .map_err(|e| Error::Store(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| Error::Store(e.to_string()))?);
+            }
+            Ok(out)
+        })
+    }
+
     /// 改标题。
     pub fn rename_session(&self, id: &SessionId, title: &str) -> Result<()> {
         self.with_conn(|c| {
@@ -379,6 +415,26 @@ mod tests {
         assert!(
             s.get_session(&im_sess).unwrap().is_some(),
             "IM 会话要落库，只是不显示"
+        );
+    }
+
+    #[test]
+    fn im_sessions_are_listable_for_diagnostics() {
+        // 不进侧栏，但必须查得到 —— 否则"哪个聊天对应哪个会话"
+        // 只能去翻数据库
+        let s = Store::in_memory().unwrap();
+        let _chat = s.create_session("普通", "m", "/tmp").unwrap();
+        let im = SessionId::from("im-oc_deadbeef");
+        s.ensure_session(&im, "飞书 · 测试群", "m", "/tmp").unwrap();
+
+        let im_only = s.list_im_sessions().unwrap();
+        assert_eq!(im_only.len(), 1);
+        assert_eq!(im_only[0].id, im);
+        assert_eq!(im_only[0].title, "飞书 · 测试群");
+        // 反推 chat_id：界面就是把 im- 前缀切掉
+        assert_eq!(
+            im_only[0].id.as_str().trim_start_matches("im-"),
+            "oc_deadbeef"
         );
     }
 

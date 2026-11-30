@@ -173,6 +173,8 @@ pub struct FeishuChannel {
     seen: Mutex<VecDeque<String>>,
     /// 事件通道。`start` 时填上，发消息失败要往这里报。
     events: Mutex<Option<mpsc::Sender<ImEvent>>>,
+    /// chat_id → 群名。查过一次就记住，别每条消息都打一次 API。
+    chat_names: Mutex<std::collections::HashMap<String, Option<String>>>,
 }
 
 /// 记住多少条事件 id 用来去重。
@@ -211,6 +213,7 @@ impl FeishuChannel {
             token: Mutex::new(None),
             seen: Mutex::new(VecDeque::new()),
             events: Mutex::new(None),
+            chat_names: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -384,10 +387,44 @@ impl FeishuChannel {
             thread: None,
             user_id: sender_id,
             user_name: String::new(),
+            // 群名要另发一次 API，这里先留空，调用方补上
+            chat_name: None,
             text: cleaned,
             is_group,
             raw: raw.clone(),
         })
+    }
+
+    /// 查群/会话的显示名。
+    ///
+    /// 只是为了让会话标题能认人（`飞书 · Manjaro管家` 比
+    /// `飞书 · 8e8fe2` 好认太多）。查不到就返回 `None`，绝不因此
+    /// 影响消息本身 —— 少一个 `im:chat:readonly` 权限不该让整个
+    /// 通道不可用。
+    async fn chat_name(&self, chat_id: &str) -> Option<String> {
+        if let Some(hit) = lock(&self.chat_names).get(chat_id) {
+            return hit.clone();
+        }
+
+        let name = async {
+            let token = self.token().await.ok()?;
+            let url = format!("{}/open-apis/im/v1/chats/{chat_id}", self.cfg.base());
+            let resp = self.http.get(&url).bearer_auth(token).send().await.ok()?;
+            let body: serde_json::Value = resp.json().await.ok()?;
+            if body.get("code").and_then(serde_json::Value::as_i64) != Some(0) {
+                return None;
+            }
+            body.pointer("/data/name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+        }
+        .await;
+
+        // 查不到也记下来：没权限的话每次消息都白打一次 API
+        lock(&self.chat_names).insert(chat_id.to_string(), name.clone());
+        name
     }
 
     /// 这个用户允许操作吗。
@@ -607,9 +644,12 @@ impl FeishuChannel {
                         }
                     }
 
-                    let Some(msg) = self.parse_event(&raw) else {
+                    let Some(mut msg) = self.parse_event(&raw) else {
                         continue;
                     };
+                    // 补上群名。放在 ACL 判定之前：拒绝提示里也该能
+                    // 看出是哪个群在说话
+                    msg.chat_name = self.chat_name(&msg.chat_id).await;
 
                     if !self.allowed(&msg.user_id) {
                         // 第一次见到这个人，把他的 id 报出来，用户才知道该往

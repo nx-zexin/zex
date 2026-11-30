@@ -9560,15 +9560,23 @@ impl ChatView {
         // 必须先落库：`tasks` 表对 `sessions` 有外键，没有这一行的话
         // 任务建不出来，而且失败是**静默的** —— 用户只会看到界面
         // 一直"执行中"，工作台里什么都没有
-        let tail = msg.chat_id.rsplit('_').next().unwrap_or(&msg.chat_id);
-        let short = if tail.len() > 6 {
-            &tail[tail.len() - 6..]
-        } else {
-            tail
+        // 标题优先用群名：`飞书 · Manjaro管家` 比 `飞书 · 8e8fe2` 好认，
+        // 用户一看就知道是哪个聊天。查不到才退回 chat_id 尾号 ——
+        // 尾号只求列表里能区分，完整 id 在设置页能看到
+        let label = match msg.chat_name.clone() {
+            Some(name) => name,
+            None => {
+                let tail = msg.chat_id.rsplit('_').next().unwrap_or(&msg.chat_id);
+                if tail.len() > 6 {
+                    tail[tail.len() - 6..].to_string()
+                } else {
+                    tail.to_string()
+                }
+            }
         };
         let _ = self.store.ensure_session(
             &zex_core::SessionId::from(session_id.as_str()),
-            &format!("{} · {}", msg.kind.label(), short),
+            &format!("{} · {}", msg.kind.label(), label),
             &self.im_model(),
             &self.cwd,
         );
@@ -9820,6 +9828,71 @@ impl ChatView {
                             ),
                     ),
             )
+            .child({
+                // 已绑定的聊天：用户问"哪个会话是哪个群"时，这里直接能看到。
+                // 会话 id 就是 `im-` + chat_id，所以把前缀切掉就是 chat_id
+                let bound = self.store.list_im_sessions().unwrap_or_default();
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(rgb(palette().border))
+                    .bg(rgb(palette().bg_tool))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette().text))
+                                    .child("已绑定的聊天"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette().text_dim))
+                                    .child(format!("{} 个", bound.len())),
+                            ),
+                    );
+
+                if bound.is_empty() {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette().text_muted))
+                            .child("还没有。在飞书里给机器人发一句话就会建一条。"),
+                    );
+                }
+                for ses in bound {
+                    let chat_id = ses.id.as_str().trim_start_matches("im-").to_string();
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .py_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette().text))
+                                    .child(ses.title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette().text_dim))
+                                    .child(format!("chat_id: {chat_id}")),
+                            ),
+                    );
+                }
+                card
+            })
             .into_any_element()
     }
 
