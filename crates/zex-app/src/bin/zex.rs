@@ -789,6 +789,14 @@ struct ChatView {
     im_app_secret: Entity<InputState>,
     /// 飞书配置：允许操作的用户 open_id，逗号或换行分隔。
     im_allowed: Entity<InputState>,
+    /// 正在为哪条会话挑聊天群（打开设置页时定的目标）。
+    ///
+    /// `None` = 没人在挑，设置页按"当前选中的会话"走。
+    im_bind_target: Option<String>,
+    /// 聊天窗口列表的搜索框。
+    ///
+    /// 群多了必须有：一百个群一路滚下去找某一串 `oc_…` 不现实。
+    im_chat_filter: Entity<InputState>,
     /// 手动输入要关联的聊天地址（`oc_` 群 / `ou_` 个人）。
     ///
     /// 为什么要手填：地址列表只收录"发过消息的"，而用户常常是先想配好、
@@ -1120,6 +1128,8 @@ impl ChatView {
         });
         let im_bind_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("oc_…（群）或 ou_…（个人）"));
+        let im_chat_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索群名或 chat_id"));
         // 自动任务表单的框：常驻，打开表单时填值
         let auto_name = cx.new(|cx| InputState::new(window, cx).placeholder("给它起个名字"));
         let auto_prompt = cx.new(|cx| {
@@ -1409,6 +1419,8 @@ impl ChatView {
             im_app_secret,
             im_allowed,
             im_bind_input,
+            im_bind_target: None,
+            im_chat_filter,
             im_channels: Vec::new(),
             im_status: std::collections::BTreeMap::new(),
             im_sessions: std::collections::BTreeMap::new(),
@@ -7617,9 +7629,16 @@ impl ChatView {
         let view = cx.entity().downgrade();
         let tx = self.cmd_tx.clone();
         let sid_owned = sid.to_string();
-        // 聊天窗口列表在这里算好带进闭包：菜单回调只有 App，
-        // 拿不到 `&self`
-        let chats = self.im_chats();
+        // 这条会话当前关联的是谁：只用来在菜单上显示一行状态，
+        // 不把整个群列表铺进菜单
+        let bound_title = self
+            .chat_for_session(&zex_core::SessionId::from(sid))
+            .and_then(|addr| {
+                self.im_chats()
+                    .into_iter()
+                    .find(|(c, _, _)| *c == addr)
+                    .map(|(_, title, _)| title)
+            });
 
         // 直接用 Button 的 dropdown_menu：DropdownButton 会额外渲染一个
         // 带箭头的半按钮，在 240px 的侧栏里占掉两倍宽度。
@@ -7630,7 +7649,7 @@ impl ChatView {
                 let sid = sid_owned.clone();
                 let view = view.clone();
                 let tx = tx.clone();
-                let chats = chats.clone();
+                let bound_title = bound_title.clone();
                 move |menu, _window, _cx| {
                     let (sid_rename, view_rename) = (sid.clone(), view.clone());
                     let (sid_clear, tx_clear) = (sid.clone(), tx.clone());
@@ -7667,27 +7686,23 @@ impl ChatView {
                             });
                         }));
 
-                    // 关联聊天群：把这条会话接到某个飞书群（或解开）。
-                    // 一个群只连一个会话，所以点另一个群等于改绑
-                    if !chats.is_empty() {
-                        menu = menu.separator();
-                        for (chat_id, title, bound) in chats.iter() {
-                            let is_here = bound.as_deref() == Some(sid.as_str());
-                            let label = if is_here {
-                                format!("✓ 已关联：{title}")
-                            } else {
-                                format!("关联到：{title}")
-                            };
-                            let (cid, sess, v) = (chat_id.clone(), sid.clone(), view.clone());
-                            menu =
-                                menu.item(PopupMenuItem::new(label).on_click(move |_, _w, cx| {
-                                    let (cid, sess) = (cid.clone(), sess.clone());
-                                    let _ = v.update(cx, |this, cx| {
-                                        this.bind_session_to_chat(&cid, &sess, cx);
-                                    });
-                                }));
-                        }
-                    }
+                    // 关联聊天群：**固定一项**，不把群列进来。
+                    //
+                    // 之前是把每个群铺成一条菜单项 —— 三个群还行，
+                    // 一百个群这菜单就没法看了，而且项目数量是随数据涨的，
+                    // 菜单该是固定的。选择放到设置页（有搜索和滚动）。
+                    menu = menu.separator();
+                    let (sess, v) = (sid.clone(), view.clone());
+                    let label = match bound_title.as_deref() {
+                        Some(t) => format!("已关联：{t}"),
+                        None => "关联聊天群…".to_string(),
+                    };
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _w, cx| {
+                        let sess = sess.clone();
+                        let _ = v.update(cx, |this, cx| {
+                            this.open_im_binding_for(&sess, cx);
+                        });
+                    }));
                     menu
                 }
             })
@@ -9867,9 +9882,27 @@ impl ChatView {
     /// 绑了之后两边就是同一段对话：飞书里说的话进这个会话，
     /// 这个会话在 PC 上说的话也发到那个群。
     fn toggle_chat_binding(&mut self, chat_id: &str, cx: &mut Context<Self>) {
-        // 设置页那个按钮：拿当前选中的会话去绑/解
-        let sid = self.active_session.clone();
+        let sid = self.im_bind_session();
         self.bind_session_to_chat(chat_id, &sid, cx);
+    }
+
+    /// 这次操作要绑到哪条会话。
+    ///
+    /// 从会话菜单进来的话是"那一行"，否则是侧栏当前选中的那个 ——
+    /// 用同一个函数取，避免两条路径各认一个会话。
+    fn im_bind_session(&self) -> String {
+        self.im_bind_target
+            .clone()
+            .unwrap_or_else(|| self.active_session.clone())
+    }
+
+    /// 会话 id → 标题（给界面显示用）。
+    fn session_title(&self, id: &str) -> String {
+        self.sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.title.clone())
+            .unwrap_or_else(|| id.to_string())
     }
 
     /// 把某条会话绑到某个聊天窗口；已经绑在它上面就解开。
@@ -9973,6 +10006,17 @@ impl ChatView {
         channel.send_text(chat_id, text);
     }
 
+    /// 打开设置页，并且把"要绑哪条会话"定下来。
+    ///
+    /// 菜单里只有这一项入口 —— 群列表放在设置页是因为那边能滚动、
+    /// 能搜索，而菜单项数量会随数据涨，那是菜单不该有的性质。
+    fn open_im_binding_for(&mut self, session: &str, cx: &mut Context<Self>) {
+        self.im_bind_target = Some(session.to_string());
+        self.settings = Some(SettingsTab::Im);
+        self.mode = ViewMode::Chat;
+        cx.notify();
+    }
+
     /// 手动填一个地址，绑到当前选中的会话。
     ///
     /// 界面上那串 `oc_…` / `ou_…` 用户从飞书里拷过来就行 —— 比让他
@@ -9991,7 +10035,7 @@ impl ChatView {
             cx.notify();
             return;
         }
-        let sid = self.active_session.clone();
+        let sid = self.im_bind_session();
         self.bind_session_to_chat(&addr, &sid, cx);
         self.im_bind_input
             .update(cx, |st, cx| st.set_value("", window, cx));
@@ -10147,6 +10191,24 @@ impl ChatView {
                                  桌面关掉时连接会断——助理跑在这台电脑上。",
                     )),
             )
+            // 从会话菜单点"关联聊天群…"进来时，明确告诉他在给谁配
+            .child(match &self.im_bind_target {
+                Some(t) => div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.0))
+                    .bg(rgb(palette().brand_soft))
+                    .border_1()
+                    .border_color(rgb(palette().brand_border))
+                    .text_xs()
+                    .text_color(rgb(palette().text))
+                    .child(format!(
+                        "正在为「{}」关联聊天群 —— 在下面点「关联到这个会话」",
+                        self.session_title(t)
+                    ))
+                    .into_any_element(),
+                None => div().into_any_element(),
+            })
             // ─── 飞书 ───
             .child(
                 div()
@@ -10252,9 +10314,10 @@ impl ChatView {
                             ),
                     )
                     .child(div().text_xs().text_color(rgb(palette().text_muted)).child(
-                        "绑到会话之后两边就是同一段对话：飞书里说的进这个会话，\
-                                 这个会话在电脑上说的也发到那个群。不绑的群各自独立。",
-                    ));
+                        "关联之后两边就是同一段对话：飞书里说的进这个会话，\
+                         这个会话在电脑上说的也发到那个群。没关联的群各自独立。",
+                    ))
+                    .child(Input::new(&self.im_chat_filter));
 
                 if chats.is_empty() {
                     card = card.child(
@@ -10270,7 +10333,7 @@ impl ChatView {
                     let label = if is_bound {
                         "解绑"
                     } else {
-                        "绑到当前会话"
+                        "关联到这个会话"
                     };
                     let head = if is_bound {
                         title.clone()
@@ -10311,10 +10374,14 @@ impl ChatView {
                                     )
                                     .child(
                                         div().text_xs().text_color(rgb(palette().text_dim)).child(
-                                            if is_bound {
-                                                "绑定中".to_string()
-                                            } else {
-                                                format!("当前会话：{}", self.active_session)
+                                            {
+                                                let target =
+                                                    self.session_title(&self.im_bind_session());
+                                                if is_bound {
+                                                    format!("已关联到「{target}」")
+                                                } else {
+                                                    format!("将关联到「{target}」")
+                                                }
                                             },
                                         ),
                                     ),
