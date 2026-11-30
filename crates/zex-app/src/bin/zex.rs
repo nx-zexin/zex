@@ -797,6 +797,13 @@ struct ChatView {
     ///
     /// 群多了必须有：一百个群一路滚下去找某一串 `oc_…` 不现实。
     im_chat_filter: Entity<InputState>,
+    /// 「新建关联」表单是否展开。
+    ///
+    /// 展开后是"输入 chat_id + 从会话列表里挑一个" —— 不需要先去侧栏
+    /// 选中目标会话，一步到位。
+    im_new_bind_open: bool,
+    /// 表单里选中的会话。
+    im_new_bind_session: Option<String>,
     /// 手动输入要关联的聊天地址（`oc_` 群 / `ou_` 个人）。
     ///
     /// 为什么要手填：地址列表只收录"发过消息的"，而用户常常是先想配好、
@@ -1420,6 +1427,8 @@ impl ChatView {
             im_allowed,
             im_bind_input,
             im_bind_target: None,
+            im_new_bind_open: false,
+            im_new_bind_session: None,
             im_chat_filter,
             im_channels: Vec::new(),
             im_status: std::collections::BTreeMap::new(),
@@ -10006,6 +10015,157 @@ impl ChatView {
         channel.send_text(chat_id, text);
     }
 
+    /// 「新建关联」表单：填 chat_id + 从会话列表里挑一个 + 确定。
+    ///
+    /// 为什么要有这个表单：绑定是"群 → 会话"的配对，两边都得选。
+    /// 只给一个按钮（绑到当前选中）的话，用户要来回切侧栏，
+    /// 而 100 个群配起来就是 100 次切换。
+    fn render_new_bind_form(&self, cx: &mut Context<Self>) -> AnyElement {
+        // 已经关联出去的会话不再列：一个会话只连一个聊天地址
+        let taken: Vec<&str> = self.im_sessions.values().map(String::as_str).collect();
+        let free: Vec<&SessionItem> = self
+            .sessions
+            .iter()
+            .filter(|s| !taken.contains(&s.id.as_str()))
+            .collect();
+
+        let mut form = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(palette().border))
+            .bg(rgb(palette().bg_main))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette().text_muted))
+                    .child("聊天地址（oc_ 群 / ou_ 个人）"),
+            )
+            .child(Input::new(&self.im_bind_input))
+            .child(div().text_xs().text_color(rgb(palette().text_muted)).child(
+                if free.is_empty() {
+                    "所有会话都已关联了聊天".to_string()
+                } else {
+                    format!("选一个会话（{} 个空闲）", free.len())
+                },
+            ));
+
+        // 会话列表：可滚，最多十行高。会话数量同样是随数据涨的，
+        // 得给它一个上限而不是让它把整页顶开
+        let mut list = div()
+            .id("im-free-sessions")
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .max_h(px(220.0))
+            .overflow_y_scroll();
+        for s in &free {
+            let picked = self.im_new_bind_session.as_deref() == Some(s.id.as_str());
+            let sid = s.id.clone();
+            let mut row = div()
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(palette().bg_hover)));
+            if picked {
+                row = row.bg(rgb(palette().brand_soft));
+            }
+            list = list.child(
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(if picked {
+                            palette().brand
+                        } else {
+                            palette().text_dim
+                        }))
+                        .child(if picked { "●" } else { "○" }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(palette().text))
+                        .child(s.title.clone()),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
+                        this.im_new_bind_session = Some(sid.clone());
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        form = form.child(list);
+
+        let ready = self.im_new_bind_session.is_some()
+            && !self.im_bind_input.read(cx).value().trim().is_empty();
+        let mut confirm = Button::new("im-new-confirm").compact().label("确定");
+        if ready {
+            confirm = confirm.primary();
+        }
+        form.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1())
+                .child(
+                    Button::new("im-new-cancel")
+                        .ghost()
+                        .compact()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.im_new_bind_open = false;
+                            this.im_new_bind_session = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    confirm.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.confirm_new_bind(window, cx)
+                    })),
+                ),
+        )
+        .into_any_element()
+    }
+
+    /// 确定「新建关联」。
+    fn confirm_new_bind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let addr = self.im_bind_input.read(cx).value().trim().to_string();
+        let Some(session) = self.im_new_bind_session.clone() else {
+            self.status = "先选一个会话".into();
+            cx.notify();
+            return;
+        };
+        if addr.is_empty() {
+            self.status = "填一个 chat_id（oc_…）或 open_id（ou_…）".into();
+            cx.notify();
+            return;
+        }
+        if !addr.starts_with("oc_") && !addr.starts_with("ou_") {
+            self.status = "地址要以 oc_（群/会话）或 ou_（个人）开头".into();
+            cx.notify();
+            return;
+        }
+
+        self.bind_session_to_chat(&addr, &session, cx);
+        self.im_new_bind_open = false;
+        self.im_new_bind_session = None;
+        self.im_bind_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+    }
+
     /// 打开设置页，并且把"要绑哪条会话"定下来。
     ///
     /// 菜单里只有这一项入口 —— 群列表放在设置页是因为那边能滚动、
@@ -10015,30 +10175,6 @@ impl ChatView {
         self.settings = Some(SettingsTab::Im);
         self.mode = ViewMode::Chat;
         cx.notify();
-    }
-
-    /// 手动填一个地址，绑到当前选中的会话。
-    ///
-    /// 界面上那串 `oc_…` / `ou_…` 用户从飞书里拷过来就行 —— 比让他
-    /// 去数据库里翻可复制粘贴的东西强。
-    fn bind_chat_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let addr = self.im_bind_input.read(cx).value().trim().to_string();
-        if addr.is_empty() {
-            self.status = "填一个 chat_id（oc_…）或 open_id（ou_…）".into();
-            cx.notify();
-            return;
-        }
-        // 前缀校验：这两个开头的才是能用的 id，填错时立刻指出来，
-        // 别等到"绑好了但没反应"再来查
-        if !addr.starts_with("oc_") && !addr.starts_with("ou_") {
-            self.status = "地址要以 oc_（群/会话）或 ou_（个人）开头".into();
-            cx.notify();
-            return;
-        }
-        let sid = self.im_bind_session();
-        self.bind_session_to_chat(&addr, &sid, cx);
-        self.im_bind_input
-            .update(cx, |st, cx| st.set_value("", window, cx));
     }
 
     /// 这条消息该进哪个会话。
@@ -10391,49 +10527,30 @@ impl ChatView {
 
                 // 手动填地址：列表只收录"发过消息的"，而用户常常想
                 // 先把群配好再让人来用
-                card =
-                    card.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .pt_3()
-                            .border_t_1()
-                            .border_color(rgb(palette().border_soft))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(palette().text_muted))
-                                    .child("手动关联（列表里没有的群也能填）"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().flex_1().child(Input::new(&self.im_bind_input)))
-                                    .child(
-                                        Button::new("im-bind-manual")
-                                            .compact()
-                                            .label("绑到当前会话")
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, window, cx| {
-                                                    this.bind_chat_from_input(window, cx);
-                                                },
-                                            )),
-                                    ),
-                            )
-                            .child(div().text_xs().text_color(rgb(palette().text_dim)).child(
-                                format!(
-                                "会绑到：{}（先在侧栏选中目标会话）",
-                                self.sessions
-                                    .iter()
-                                    .find(|s| s.id == self.active_session)
-                                    .map(|s| s.title.clone())
-                                    .unwrap_or_else(|| self.active_session.clone())
-                            ),
-                            )),
-                    );
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(rgb(palette().border_soft))
+                        .child(if self.im_new_bind_open {
+                            self.render_new_bind_form(cx)
+                        } else {
+                            Button::new("im-new-bind")
+                                .compact()
+                                .label("＋ 新建关联")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.im_new_bind_open = true;
+                                    this.im_new_bind_session = None;
+                                    this.im_bind_input
+                                        .update(cx, |st, cx| st.set_value("", window, cx));
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        }),
+                );
 
                 card
             })
