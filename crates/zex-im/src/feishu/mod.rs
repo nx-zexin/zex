@@ -553,6 +553,9 @@ impl FeishuChannel {
             .await
             .map_err(|e| Error::Transport(format!("连不上长连接地址：{e}")))?;
         let (mut sink, mut source) = stream.split();
+        // 这条是"真的连上了"，和上面那条"建立中"要能分开看 ——
+        // 排查时最常见的问题是卡在建连阶段（TLS、代理、防火墙）
+        tracing::info!("飞书长连接已建立，可以收消息了");
 
         let _ = events
             .send(ImEvent::Status(crate::ChannelStatus {

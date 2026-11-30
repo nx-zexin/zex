@@ -9519,6 +9519,11 @@ impl ChatView {
 
         // 表单里也填上：用户进设置页看到的是现在的配置，
         // 而不是两个空框让他重输一遍（还会以为没保存）
+        tracing::info!(
+            app_id = %cfg.app_id,
+            allowed = cfg.allowed_users.len(),
+            "启动时接上已配置的 IM 渠道"
+        );
         self.im_app_id
             .update(cx, |st, cx| st.set_value(cfg.app_id.clone(), window, cx));
         self.im_app_secret.update(cx, |st, cx| {
@@ -13087,8 +13092,12 @@ fn main() {
         use tracing_subscriber::layer::SubscriberExt as _;
         use tracing_subscriber::util::SubscriberInitExt as _;
 
+        // 默认只记 warn，但 IM 渠道单独提到 info：连上了、断了、在重连
+        // 这几件事是用户排查"机器人为什么不理我"的唯一线索，而它们
+        // 本来就不是警告级别 —— 淹在 warn 里等于没有。
+        // 用 RUST_LOG 仍可整体覆盖。
         let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,zex_im=info"));
 
         // 文件那一层：GUI 经常没有终端可看（Windows 上根本没有控制台），
         // 出问题时这是唯一能事后回看的地方。初始化失败就只用终端那层 ——
