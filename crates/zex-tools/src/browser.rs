@@ -501,4 +501,70 @@ mod tests {
         let size = std::fs::metadata(path).unwrap().len();
         assert!(size > 1000, "截出来的文件太小，多半是空的：{size} 字节");
     }
+
+    /// 真机：内部滚动容器（后台管理页的典型结构）也要能整页截到。
+    ///
+    /// 造一个 `body` 锁死、内容区自己滚的页面，截图高度必须覆盖
+    /// 内容高度而不是视口高度 —— 之前这里截出来只有一屏。
+    /// 顺带确认截完把容器还原了，没把页面改残。
+    ///
+    /// `cargo test -p zex-tools inner_scroller -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn inner_scroller_is_expanded() {
+        let dir = std::env::temp_dir().join("zex-scroller-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("page.html");
+        std::fs::write(
+            &page,
+            r#"<!doctype html><meta charset=utf-8>
+<style>
+  html, body { height: 100%; margin: 0; overflow: hidden; }
+  #box { height: 100%; overflow-y: auto; }
+  .tall { height: 3000px; background: linear-gradient(#f00, #00f); }
+</style>
+<div id=box><div class=tall></div></div>"#,
+        )
+        .unwrap();
+
+        let (browser, _) = zex_browser::attach().await.unwrap();
+        browser
+            .goto(&format!("file://{}", page.display()))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        // 前提：这个页面的文档高度确实只有视口那么高
+        let doc = browser
+            .eval("document.documentElement.scrollHeight")
+            .await
+            .unwrap()
+            .as_u64()
+            .unwrap();
+        assert!(doc < 1500, "测试页面没造对，文档高度应该约等于视口：{doc}");
+
+        let shot = browser.screenshot(true).await.unwrap();
+        assert!(
+            shot.page_height >= 3000,
+            "整页高度应该覆盖 3000px 的内容，实际 {}",
+            shot.page_height
+        );
+
+        // 还原：不许留下撑开的痕迹
+        let after = browser
+            .eval(
+                r#"(() => ({
+                h: document.documentElement.scrollHeight,
+                left: document.querySelectorAll('[data-zex-style]').length
+            }))()"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(after["left"], 0, "截完要清掉临时样式标记");
+        assert!(
+            after["h"].as_u64().unwrap() < 1500,
+            "截完要还原容器高度，实际 {}",
+            after["h"]
+        );
+    }
 }

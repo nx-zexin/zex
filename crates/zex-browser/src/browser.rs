@@ -305,7 +305,17 @@ impl Browser {
             });
         }
 
-        // ① 先把页面从头滚到底再滚回来。
+        // ① 把内部滚动容器撑开。
+        //
+        // 后台管理页面（Vben、Ant Design Pro 这类）几乎都是
+        // `body { overflow: hidden }` + 一个 `overflow: auto` 的
+        // 内容区在滚。这时 `documentElement.scrollHeight` 就等于
+        // 视口高度，整页截图只能截到一屏 —— 实测一个 OA 看板：
+        // 文档高 1051（=视口高），真正的内容有 2054，全在
+        // `.vben-layout-content` 里。
+        let expanded = self.expand_scrollers().await;
+
+        // ② 先把页面从头滚到底再滚回来。
         //
         // 不做这一步，`loading="lazy"` 的图根本没请求过 —— 实测一个
         // 维基百科条目 28 张图里有 19 张是空的，截出来一堆白块。
@@ -351,12 +361,73 @@ impl Browser {
             }))
             .await?;
 
+        // 截完把撑开的容器还原，别把用户的页面改残
+        if expanded > 0 {
+            if let Err(e) = self
+                .eval(
+                    r#"(() => {
+                        for (const el of document.querySelectorAll('[data-zex-style]')) {
+                            const prev = el.getAttribute('data-zex-style');
+                            if (prev === '') el.removeAttribute('style');
+                            else el.setAttribute('style', prev);
+                            el.removeAttribute('data-zex-style');
+                        }
+                        return true;
+                    })()"#,
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "还原滚动容器样式失败，页面可能保持展开状态");
+            }
+        }
+
         Ok(Shot {
             data,
             truncated,
             page_height: height as u32,
             captured_height: captured_css as u32,
         })
+    }
+
+    /// 找出真正在滚动的容器并临时撑开，返回被改动的元素数。
+    ///
+    /// 只撑开明显是"内容区"的那一个（滚动距离最大的），并把它的
+    /// 祖先链上所有高度/溢出约束一起解开 —— 只解容器本身没用，
+    /// 父层 `height: 100%` 照样把它压回去。
+    async fn expand_scrollers(&self) -> usize {
+        let script = r#"(() => {
+            const overflowers = [...document.querySelectorAll('*')].filter(e => {
+                const s = getComputedStyle(e);
+                return /auto|scroll/.test(s.overflowY) && e.scrollHeight > e.clientHeight + 50;
+            });
+            if (!overflowers.length) return 0;
+
+            const el = overflowers.sort((a, b) => b.scrollHeight - a.scrollHeight)[0];
+            let n = 0;
+            for (let cur = el; cur && cur !== document.documentElement; cur = cur.parentElement) {
+                // 记下原样式，截图后原样贴回去
+                cur.setAttribute('data-zex-style', cur.getAttribute('style') || '');
+                cur.style.height = 'auto';
+                cur.style.maxHeight = 'none';
+                cur.style.overflow = 'visible';
+                n++;
+            }
+            // html 自己被锁死时 window 也滚不动，展开就白做了
+            const de = document.documentElement;
+            if (/hidden|clip/.test(getComputedStyle(de).overflowY)) {
+                de.setAttribute('data-zex-style', de.getAttribute('style') || '');
+                de.style.overflowY = 'visible';
+                n++;
+            }
+            return n;
+        })()"#;
+        match self.eval(script).await {
+            Ok(v) => v.as_u64().unwrap_or(0) as usize,
+            Err(e) => {
+                tracing::warn!(error = %e, "撑开滚动容器失败，整页截图可能只有一屏");
+                0
+            }
+        }
     }
 
     /// 发一次 `Page.captureScreenshot` 并取出 base64。
