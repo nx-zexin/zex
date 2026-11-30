@@ -9574,12 +9574,22 @@ impl ChatView {
                 }
             }
         };
-        let _ = self.store.ensure_session(
-            &zex_core::SessionId::from(session_id.as_str()),
-            &format!("{} · {}", msg.kind.label(), label),
-            &self.im_model(),
-            &self.cwd,
-        );
+        let sid = zex_core::SessionId::from(session_id.as_str());
+        let title = format!("{} · {}", msg.kind.label(), label);
+        if self
+            .store
+            .ensure_session(&sid, &title, &self.im_model(), &self.cwd)
+            .is_ok()
+        {
+            // `ensure_session` 是 INSERT OR IGNORE，已存在的行标题不会变。
+            // 第一次可能没查到群名（权限没开），后来查到了就得把标题
+            // 补上 —— 否则它永远是 `飞书 · 8e8fe2`
+            if let Ok(Some(cur)) = self.store.get_session(&sid) {
+                if cur.title != title {
+                    let _ = self.store.rename_session(&sid, &title);
+                }
+            }
+        }
 
         self.dispatch_prompt_to(
             session_id,
