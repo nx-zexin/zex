@@ -789,6 +789,11 @@ struct ChatView {
     im_app_secret: Entity<InputState>,
     /// 飞书配置：允许操作的用户 open_id，逗号或换行分隔。
     im_allowed: Entity<InputState>,
+    /// 手动输入要关联的聊天地址（`oc_` 群 / `ou_` 个人）。
+    ///
+    /// 为什么要手填：地址列表只收录"发过消息的"，而用户常常是先想配好、
+    /// 再让人来用 —— 总不能要求对方先发一句废话才能配。
+    im_bind_input: Entity<InputState>,
     /// 运行中的 IM 渠道。
     ///
     /// 存 `Arc<dyn ImChannel>` 而不是具体类型：界面只关心
@@ -1113,6 +1118,8 @@ impl ChatView {
             InputState::new(window, cx)
                 .placeholder("ou_xxx, ou_yyy（逗号或换行分隔，留空=谁都不许）")
         });
+        let im_bind_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("oc_…（群）或 ou_…（个人）"));
         // 自动任务表单的框：常驻，打开表单时填值
         let auto_name = cx.new(|cx| InputState::new(window, cx).placeholder("给它起个名字"));
         let auto_prompt = cx.new(|cx| {
@@ -1401,6 +1408,7 @@ impl ChatView {
             im_app_id,
             im_app_secret,
             im_allowed,
+            im_bind_input,
             im_channels: Vec::new(),
             im_status: std::collections::BTreeMap::new(),
             im_sessions: std::collections::BTreeMap::new(),
@@ -9955,6 +9963,30 @@ impl ChatView {
         channel.send_text(chat_id, text);
     }
 
+    /// 手动填一个地址，绑到当前选中的会话。
+    ///
+    /// 界面上那串 `oc_…` / `ou_…` 用户从飞书里拷过来就行 —— 比让他
+    /// 去数据库里翻可复制粘贴的东西强。
+    fn bind_chat_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let addr = self.im_bind_input.read(cx).value().trim().to_string();
+        if addr.is_empty() {
+            self.status = "填一个 chat_id（oc_…）或 open_id（ou_…）".into();
+            cx.notify();
+            return;
+        }
+        // 前缀校验：这两个开头的才是能用的 id，填错时立刻指出来，
+        // 别等到"绑好了但没反应"再来查
+        if !addr.starts_with("oc_") && !addr.starts_with("ou_") {
+            self.status = "地址要以 oc_（群/会话）或 ou_（个人）开头".into();
+            cx.notify();
+            return;
+        }
+        let sid = self.active_session.clone();
+        self.bind_session_to_chat(&addr, &sid, cx);
+        self.im_bind_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+    }
+
     /// 这条消息该进哪个会话。
     ///
     /// 两级：先按**会话**（`chat_id`）找，再按**人**（`open_id`）找。
@@ -10279,6 +10311,53 @@ impl ChatView {
                             ),
                     );
                 }
+
+                // 手动填地址：列表只收录"发过消息的"，而用户常常想
+                // 先把群配好再让人来用
+                card =
+                    card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .pt_3()
+                            .border_t_1()
+                            .border_color(rgb(palette().border_soft))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette().text_muted))
+                                    .child("手动关联（列表里没有的群也能填）"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().flex_1().child(Input::new(&self.im_bind_input)))
+                                    .child(
+                                        Button::new("im-bind-manual")
+                                            .compact()
+                                            .label("绑到当前会话")
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, window, cx| {
+                                                    this.bind_chat_from_input(window, cx);
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(rgb(palette().text_dim)).child(
+                                format!(
+                                "会绑到：{}（先在侧栏选中目标会话）",
+                                self.sessions
+                                    .iter()
+                                    .find(|s| s.id == self.active_session)
+                                    .map(|s| s.title.clone())
+                                    .unwrap_or_else(|| self.active_session.clone())
+                            ),
+                            )),
+                    );
+
                 card
             })
             .into_any_element()
