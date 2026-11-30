@@ -9587,8 +9587,18 @@ impl ChatView {
             "启动时接上已配置的 IM 渠道"
         );
         // 绑定关系载入内存：双向同步全靠它。改配置后要重启或点
-        // 「重新连接」才会重读 —— 和凭证同一个生命周期
-        self.im_sessions = cfg.bindings.clone();
+        // 「重新连接」才会重读 —— 和凭证同一个生命周期。
+        //
+        // 手改配置可能写出"一个会话连两个群"，那种情况下两个群的消息
+        // 会灌进同一段对话，看起来像有人在自言自语。这里收敛成一条
+        let (bindings, dropped) = dedupe_bindings(&cfg.bindings);
+        if !dropped.is_empty() {
+            tracing::warn!(
+                dropped = ?dropped,
+                "配置里一个会话连了多个群，多余的关联已忽略"
+            );
+        }
+        self.im_sessions = bindings;
 
         self.im_app_id
             .update(cx, |st, cx| st.set_value(cfg.app_id.clone(), window, cx));
@@ -13343,6 +13353,29 @@ fn approval_notice(req: &ApprovalRequest) -> String {
     )
 }
 
+/// 一个会话只能连一个聊天地址：多余的扔掉。
+///
+/// 配置是给人手改的，写出"两个群绑同一个会话"很正常。不收敛的话，
+/// 两个群的消息会同时灌进同一段对话 —— 读起来像有人在自言自语，
+/// 而且两边都在等回复。
+///
+/// 保留字典序最小的那个：`BTreeMap` 本身有序，结果可复现，
+/// 不会每次启动挑的都不一样。
+fn dedupe_bindings(
+    bindings: &std::collections::BTreeMap<String, String>,
+) -> (std::collections::BTreeMap<String, String>, Vec<String>) {
+    let mut out = std::collections::BTreeMap::new();
+    let mut dropped = Vec::new();
+    for (addr, session) in bindings {
+        if out.values().any(|s| s == session) {
+            dropped.push(addr.clone());
+            continue;
+        }
+        out.insert(addr.clone(), session.clone());
+    }
+    (out, dropped)
+}
+
 /// 一条消息该进哪个会话。
 ///
 /// 先按**会话**（`chat_id`）找，再按**人**（`open_id`）找。
@@ -14386,6 +14419,33 @@ mod image_display {
             })
             .collect();
         assert_eq!(src, vec!["/home/u/.zex/shots/shot-3.png".to_string()]);
+    }
+
+    #[test]
+    fn one_session_takes_one_address() {
+        use super::dedupe_bindings;
+        let mut b = std::collections::BTreeMap::new();
+        b.insert("oc_a".into(), "ses_1".into());
+        b.insert("oc_b".into(), "ses_1".into()); // 冲突：都指向 ses_1
+        b.insert("oc_c".into(), "ses_2".into());
+
+        let (out, dropped) = dedupe_bindings(&b);
+        assert_eq!(out.len(), 2, "一个会话只留一个地址");
+        assert_eq!(dropped, vec!["oc_b".to_string()], "多余的记下来");
+        // 保留字典序最小的，结果可复现
+        assert_eq!(out.get("oc_a").map(String::as_str), Some("ses_1"));
+        assert_eq!(out.get("oc_c").map(String::as_str), Some("ses_2"));
+    }
+
+    #[test]
+    fn dedupe_keeps_clean_configs_untouched() {
+        use super::dedupe_bindings;
+        let mut b = std::collections::BTreeMap::new();
+        b.insert("oc_a".into(), "ses_1".into());
+        b.insert("ou_me".into(), "ses_2".into());
+        let (out, dropped) = dedupe_bindings(&b);
+        assert_eq!(out, b);
+        assert!(dropped.is_empty());
     }
 
     #[test]
