@@ -163,6 +163,17 @@ struct ImageViewer {
     source: String,
     /// 缩放倍数。1.0 = 原始大小（但不超过窗口）。
     zoom: f32,
+    /// 拖动偏移。(0, 0) = 图片居中。
+    ///
+    /// 放大之后一张截图往往比视口大好几倍，只能看到中间一块。
+    /// 偏移量把"想看的那一块"挪到眼前。
+    pan: Point<Pixels>,
+    /// 是否正在拖动。按住左键移动时置位。
+    dragging: bool,
+    /// 按下时的鼠标位置。
+    drag_from: Point<Pixels>,
+    /// 按下时的偏移量。拖动算的是相对量，不记录起点会越拖越快。
+    pan_from: Point<Pixels>,
 }
 
 impl ImageViewer {
@@ -173,9 +184,52 @@ impl ImageViewer {
     const MIN_ZOOM: f32 = 0.1;
     const MAX_ZOOM: f32 = 8.0;
 
+    /// 图片显示区占窗口的比例。
+    ///
+    /// 渲染和拖动钳制必须用同一组数字，否则拖到边上会先"空转"
+    /// 一段距离才停 —— 因为两边算出来的边界不一样。
+    const VIEW_W_RATIO: f32 = 0.92;
+    const VIEW_H_RATIO: f32 = 0.82;
+
+    fn new(source: String) -> Self {
+        Self {
+            source,
+            zoom: 1.0,
+            pan: point(px(0.0), px(0.0)),
+            dragging: false,
+            drag_from: point(px(0.0), px(0.0)),
+            pan_from: point(px(0.0), px(0.0)),
+        }
+    }
+
     /// 按倍数缩放，夹在上下限之间。
     fn zoomed(&self, factor: f32) -> f32 {
         (self.zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
+    }
+
+    /// 图片当前显示的像素尺寸。
+    ///
+    /// 用**确定值**而不是 `max_*`：只给上限的话，一张 300px 的小图
+    /// 在 100%→200% 之间根本不变，看起来就像"缩放没反应"。
+    fn img_size(&self) -> (f32, f32) {
+        (
+            (900.0 * self.zoom).clamp(80.0, 6000.0),
+            (650.0 * self.zoom).clamp(60.0, 4000.0),
+        )
+    }
+
+    /// 把偏移夹住，保证图片边缘不会离开视口边缘。
+    ///
+    /// 两个方向各自算"多出来的那一半"：图片比视口大多少，就能拖多远。
+    /// 图片比视口小时上限是 0，也就拖不动 —— 否则能把图拖出屏幕外，
+    /// 用户只会看到一片空白，还以为图没了。
+    fn clamp_pan(pan: Point<Pixels>, img: (f32, f32), view: (f32, f32)) -> Point<Pixels> {
+        let max_x = ((img.0 - view.0) / 2.0).max(0.0);
+        let max_y = ((img.1 - view.1) / 2.0).max(0.0);
+        point(
+            px(f32::from(pan.x).clamp(-max_x, max_x)),
+            px(f32::from(pan.y).clamp(-max_y, max_y)),
+        )
     }
 }
 
@@ -4657,10 +4711,7 @@ impl ChatView {
                             .border_color(rgb(palette().border))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                this.image_viewer = Some(ImageViewer {
-                                    source: src.clone(),
-                                    zoom: 1.0,
-                                });
+                                this.image_viewer = Some(ImageViewer::new(src.clone()));
                                 cx.notify();
                             })),
                     )
@@ -4696,28 +4747,35 @@ impl ChatView {
     ///
     /// 盖住整个窗口而不是右侧面板：看图就是要大，
     /// 挤在面板里和缩略图没区别。
-    fn render_image_viewer(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_image_viewer(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(viewer) = &self.image_viewer else {
             return div().into_any_element();
         };
         let src = viewer.source.clone();
         let zoom = viewer.zoom;
 
+        // 视口尺寸：图片的可视窗口，也是拖动边界的分母。
+        let vp = window.viewport_size();
+        let view_w = f32::from(vp.width) * ImageViewer::VIEW_W_RATIO;
+        let view_h = f32::from(vp.height) * ImageViewer::VIEW_H_RATIO;
+
         let body = match self.shown_images.get(&src) {
             Some(ShownImage::Ready(img)) => {
-                // 用**确定尺寸**而不是 max_*：max_* 只约束上限，
-                // 一张 300px 的小图在 100%→200% 之间根本不会变，
-                // 看起来就像"缩放没反应"。固定基准 + Contain 让
-                // 任何尺寸的图都随百分比变化。
-                // 放大到超出弹窗的部分由外层裁掉。
-                let w = (900.0 * zoom).clamp(80.0, 6000.0);
-                let h = (650.0 * zoom).clamp(60.0, 4000.0);
+                let (w, h) = viewer.img_size();
+                // 渲染用钳制后的值：即使 state 里存着一个超界的偏移
+                // （比如刚缩小过），也不会把图甩出可视区
+                let pan = ImageViewer::clamp_pan(viewer.pan, (w, h), (view_w, view_h));
                 gpui::img(gpui::ImageSource::Image(img.clone()))
                     .id(ElementId::Name("viewer-img".into()))
                     .w(px(w))
                     .h(px(h))
                     .object_fit(gpui::ObjectFit::Contain)
                     .rounded(px(4.0))
+                    // relative + left/top 只挪视觉位置，不改布局：
+                    // 图片仍以视口中心为锚点，拖动就是平移这个偏移
+                    .relative()
+                    .left(pan.x)
+                    .top(pan.y)
                     .into_any_element()
             }
             Some(ShownImage::Failed(e)) => div()
@@ -4779,24 +4837,51 @@ impl ChatView {
                         }),
                     ),
             )
-            .child(
+            .child({
+                let dragging = viewer.dragging;
                 div()
+                    // 固定尺寸 + 裁剪：放大后的图只露出中间一块，
+                    // 拖到哪块露哪块。用 max_* 的话容器会跟着图一起长，
+                    // 超出屏幕的部分直接被窗口切掉，拖也拖不到。
+                    .w(px(view_w))
+                    .h(px(view_h))
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .max_w(relative(0.92))
-                    .max_h(relative(0.82))
+                    .cursor(if dragging {
+                        CursorStyle::ClosedHand
+                    } else {
+                        CursorStyle::OpenHand
+                    })
                     // 图片和工具栏都是背景的兄弟层，但鼠标按下会沿命中栈
                     // 一路派发下去。在这里截住，"看图"和"操作按钮"都不会
                     // 被当成"点了空白"。
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|_: &mut Self, _: &MouseDownEvent, _w, cx| {
+                        cx.listener(|this, e: &MouseDownEvent, _w, cx| {
+                            if let Some(v) = this.image_viewer.as_mut() {
+                                v.dragging = true;
+                                v.drag_from = e.position;
+                                v.pan_from = v.pan;
+                            }
                             cx.stop_propagation();
+                            cx.notify();
                         }),
                     )
-                    .child(body),
-            )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _w, cx| {
+                            if let Some(v) = this.image_viewer.as_mut() {
+                                if v.dragging {
+                                    v.dragging = false;
+                                    cx.notify();
+                                }
+                            }
+                        }),
+                    )
+                    .child(body)
+            })
             .child(
                 // 工具栏：缩放比例 + 三档操作 + 关闭
                 div()
@@ -4852,6 +4937,9 @@ impl ChatView {
                             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                                 if let Some(v) = this.image_viewer.as_mut() {
                                     v.zoom = 1.0;
+                                    // 只回缩放不回位置，图还停在刚才拖到的角落，
+                                    // 用户会以为"还原"没生效
+                                    v.pan = point(px(0.0), px(0.0));
                                 }
                                 cx.notify();
                             })),
@@ -5864,6 +5952,40 @@ impl ChatView {
         let before = v.zoom;
         v.zoom = v.zoomed(factor);
         (v.zoom - before).abs() > f32::EPSILON
+    }
+
+    /// 拖动看图：按住左键把放大的图片挪一挪。
+    ///
+    /// 返回是否真的变了（没变就不必重绘 —— 鼠标每动一像素都重绘
+    /// 整窗，不设这道门槛拖起来会发涩）。
+    fn drag_image_pan(&mut self, pos: Point<Pixels>, viewport: Size<Pixels>) -> bool {
+        let view = (
+            f32::from(viewport.width) * ImageViewer::VIEW_W_RATIO,
+            f32::from(viewport.height) * ImageViewer::VIEW_H_RATIO,
+        );
+        let Some(v) = self.image_viewer.as_mut() else {
+            return false;
+        };
+        if !v.dragging {
+            return false;
+        }
+        let dx = f32::from(pos.x) - f32::from(v.drag_from.x);
+        let dy = f32::from(pos.y) - f32::from(v.drag_from.y);
+        if dx.abs() < 0.5 && dy.abs() < 0.5 {
+            return false;
+        }
+        // 基准是按下那一刻的偏移，不是上一帧的 —— 否则误差会累积，
+        // 拖到边上被钳住之后，鼠标回退一半图才肯动
+        let target = point(
+            px(f32::from(v.pan_from.x) + dx),
+            px(f32::from(v.pan_from.y) + dy),
+        );
+        let next = ImageViewer::clamp_pan(target, v.img_size(), view);
+        if f32::from(next.x) == f32::from(v.pan.x) && f32::from(next.y) == f32::from(v.pan.y) {
+            return false;
+        }
+        v.pan = next;
+        true
     }
 
     /// 选中一个任务，把它最近一次运行的会话读出来。
@@ -11657,7 +11779,13 @@ impl Render for ChatView {
             // 面板拖拽的移动与松手挂在整窗根容器上：
             // 手柄只有 5px 宽，鼠标一快就滑出去了，听手柄自己的
             // on_mouse_move 会在中途断掉。
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _w, cx| {
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
+                // 看图拖动挂在整窗上：图片区只占窗口八成，鼠标一快就
+                // 拖到区外，挂图片自己的 on_mouse_move 会在中途断掉
+                if this.drag_image_pan(e.position, window.viewport_size()) {
+                    cx.notify();
+                    return;
+                }
                 if !this.subagent_resizing {
                     return;
                 }
@@ -11673,8 +11801,20 @@ impl Render for ChatView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _e: &MouseUpEvent, _w, cx| {
+                    let mut dirty = false;
+                    // 松手可能发生在图片区外，这里兜一道，
+                    // 否则 dragging 会一直挂着，光标停在"抓取"状态
+                    if let Some(v) = this.image_viewer.as_mut() {
+                        if v.dragging {
+                            v.dragging = false;
+                            dirty = true;
+                        }
+                    }
                     if this.subagent_resizing {
                         this.subagent_resizing = false;
+                        dirty = true;
+                    }
+                    if dirty {
                         cx.notify();
                     }
                 }),
@@ -11729,7 +11869,7 @@ impl Render for ChatView {
         // 看图弹窗压在正文之上、提示之下：
         // 图要看全，但"已保存"这类提示不能被它盖住
         if self.image_viewer.is_some() {
-            root = root.child(self.render_image_viewer(cx));
+            root = root.child(self.render_image_viewer(window, cx));
         }
         // 提示浮在最上层，但不挡交互（只占右下角一小块）
         root = root.child(self.render_toasts(cx));
@@ -13010,6 +13150,7 @@ mod tool_preview {
 #[cfg(test)]
 mod image_display {
     use super::{ImageViewer, image_src_for, sniff_image_format};
+    use gpui_kit::{point, px};
 
     #[test]
     fn only_show_image_yields_a_source() {
@@ -13046,6 +13187,59 @@ mod image_display {
             ImageFormat::Webp
         );
         assert_eq!(sniff_image_format(b"BM\x00\x00"), ImageFormat::Bmp);
+    }
+
+    #[test]
+    fn pan_is_clamped_to_image_edges() {
+        use super::ImageViewer;
+        // 图片 1800x1300 放在 1000x800 的视口里：横向能拖 (1800-1000)/2=400，
+        // 纵向 (1300-800)/2=250
+        let p = ImageViewer::clamp_pan(
+            point(px(9999.0), px(-9999.0)),
+            (1800.0, 1300.0),
+            (1000.0, 800.0),
+        );
+        assert!(
+            (f32::from(p.x) - 400.0).abs() < 0.5,
+            "横向钳到 400，实际 {}",
+            f32::from(p.x)
+        );
+        assert!(
+            (f32::from(p.y) + 250.0).abs() < 0.5,
+            "纵向钳到 -250，实际 {}",
+            f32::from(p.y)
+        );
+    }
+
+    #[test]
+    fn small_image_cannot_be_dragged_away() {
+        use super::ImageViewer;
+        // 图片比视口小：拖不动。否则能把图拖出屏幕，只剩一片空白，
+        // 用户会以为图没了
+        let p = ImageViewer::clamp_pan(
+            point(px(500.0), super::px(500.0)),
+            (300.0, 200.0),
+            (1000.0, 800.0),
+        );
+        assert_eq!(f32::from(p.x), 0.0);
+        assert_eq!(f32::from(p.y), 0.0);
+    }
+
+    #[test]
+    fn zooming_enlarges_the_image_so_pan_gets_room() {
+        use super::ImageViewer;
+        // 100% 时 900x650；放大到 2 倍应该翻倍，
+        // 否则"放大"只是把同一张图重新描一遍
+        let mut v = ImageViewer::new("x".into());
+        let (w1, h1) = v.img_size();
+        v.zoom = 2.0;
+        let (w2, h2) = v.img_size();
+        assert!((w2 - w1 * 2.0).abs() < 1.0, "{w1} → {w2}");
+        assert!((h2 - h1 * 2.0).abs() < 1.0, "{h1} → {h2}");
+        // 放大后才有拖动空间
+        let roomy =
+            ImageViewer::clamp_pan(point(px(300.0), super::px(0.0)), (w2, h2), (1000.0, 800.0));
+        assert!((f32::from(roomy.x) - 300.0).abs() < 1.0);
     }
 
     #[test]
@@ -13092,10 +13286,7 @@ mod image_display {
 
     #[test]
     fn zoom_is_clamped() {
-        let v = ImageViewer {
-            source: "x".into(),
-            zoom: 1.0,
-        };
+        let v = ImageViewer::new("x".into());
         assert!((v.zoomed(2.0) - 2.0).abs() < f32::EPSILON);
         // 连按放大到离谱也不该超过上限
         assert!((v.zoomed(1000.0) - ImageViewer::MAX_ZOOM).abs() < f32::EPSILON);
@@ -13105,10 +13296,7 @@ mod image_display {
 
     #[test]
     fn zoom_accumulates_from_current_value() {
-        let mut v = ImageViewer {
-            source: "x".into(),
-            zoom: 1.0,
-        };
+        let mut v = ImageViewer::new("x".into());
         v.zoom = v.zoomed(1.18);
         v.zoom = v.zoomed(1.18);
         assert!((v.zoom - 1.18 * 1.18).abs() < 0.001);
