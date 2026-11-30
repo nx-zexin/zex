@@ -9536,6 +9536,14 @@ impl ChatView {
         self.start_im(cfg.clone(), cx);
     }
 
+    /// IM 会话用哪个模型。
+    ///
+    /// 跟界面上的选择走：用户在设置里挑的默认模型就是他希望干活的那个。
+    /// 取不到就留空，内核会用配置默认值。
+    fn im_model(&self) -> String {
+        self.selected_model.clone().unwrap_or_default()
+    }
+
     /// 把一条 IM 消息变成一次对内核算的提问。
     fn dispatch_im_message(
         &mut self,
@@ -9548,6 +9556,22 @@ impl ChatView {
         let session_id = format!("im-{}", msg.chat_id);
         self.im_sessions
             .insert(msg.chat_id.clone(), session_id.clone());
+
+        // 必须先落库：`tasks` 表对 `sessions` 有外键，没有这一行的话
+        // 任务建不出来，而且失败是**静默的** —— 用户只会看到界面
+        // 一直"执行中"，工作台里什么都没有
+        let tail = msg.chat_id.rsplit('_').next().unwrap_or(&msg.chat_id);
+        let short = if tail.len() > 6 {
+            &tail[tail.len() - 6..]
+        } else {
+            tail
+        };
+        let _ = self.store.ensure_session(
+            &zex_core::SessionId::from(session_id.as_str()),
+            &format!("{} · {}", msg.kind.label(), short),
+            &self.im_model(),
+            &self.cwd,
+        );
 
         self.dispatch_prompt_to(
             session_id,
