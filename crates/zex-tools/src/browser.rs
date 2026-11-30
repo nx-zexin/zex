@@ -285,6 +285,117 @@ impl Tool for BrowserEval {
     }
 }
 
+/// `browser_screenshot` 的参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ShotArgs {
+    /// 是否截整页（默认只截可视区域）。
+    #[serde(default)]
+    pub full_page: Option<bool>,
+}
+
+/// 截图当前页面，并贴进对话里。
+pub struct BrowserScreenshot {
+    /// 共享连接。
+    pub hub: Arc<BrowserHub>,
+}
+
+#[async_trait]
+impl Tool for BrowserScreenshot {
+    const NAME: &'static str = "browser_screenshot";
+    const HINT: Option<&'static str> = Some(
+        "页面上的信息用文字讲不清时用它 —— 布局、图表、验证码这类，\
+         截图比描述准确得多",
+    );
+    const RISK: Risk = Risk::ReadOnly;
+    type Args = ShotArgs;
+
+    fn description() -> &'static str {
+        "截取当前页面并显示在对话里，用户能直接看到。\
+         默认只截可视区域；要整页传 full_page: true。"
+    }
+
+    async fn call(&self, _cx: &dyn ToolCtx, args: ShotArgs) -> Result<ToolOutput> {
+        let full = args.full_page.unwrap_or(false);
+        let b64 = with_browser!(self.hub, |b| b.screenshot(full))?;
+        let bytes =
+            base64_decode(&b64).ok_or_else(|| Error::Other("截图数据不是合法的 base64".into()))?;
+        if bytes.is_empty() {
+            return Ok(ToolOutput::err("截图返回了空数据"));
+        }
+
+        let path = save_shot(&bytes)?;
+        Ok(ToolOutput::ok(format!(
+            "截图已保存并显示在对话里：{}\n用户能直接看到，不用再描述画面内容。",
+            path.display()
+        ))
+        .with_meta(serde_json::json!({
+            "kind": "image",
+            "source": path.to_string_lossy(),
+        })))
+    }
+}
+
+/// 截图存哪儿。
+///
+/// `~/.zex/shots/` 而不是临时目录：临时目录会被系统清理，
+/// 而用户经常是"过一会儿回头再看那张图"。
+fn shots_dir() -> Result<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .ok_or_else(|| Error::Other("找不到用户主目录，无法保存截图".into()))?;
+    let dir = std::path::PathBuf::from(home).join(".zex").join("shots");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| Error::Other(format!("无法创建截图目录 {}: {e}", dir.display())))?;
+    Ok(dir)
+}
+
+/// 落盘并返回绝对路径。
+fn save_shot(bytes: &[u8]) -> Result<std::path::PathBuf> {
+    let dir = shots_dir()?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("shot-{stamp}.png"));
+    std::fs::write(&path, bytes)
+        .map_err(|e| Error::Other(format!("写入截图失败 {}: {e}", path.display())))?;
+    Ok(path)
+}
+
+/// 标准 base64 解码。CDP 的截图就是这一种，不需要 base64url 变体。
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a') as u32 + 26,
+            b'0'..=b'9' => (c - b'0') as u32 + 52,
+            b'+' => 62,
+            b'/' => 63,
+            // 换行：CDP 有时会把长 base64 折行
+            b'\n' | b'\r' => return None,
+            _ => return None,
+        })
+    }
+    let cleaned: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let trimmed = cleaned.trim_end_matches('=');
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let mut n = 0u32;
+        for (i, &c) in chunk.iter().enumerate() {
+            n |= val(c)? << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
 /// 一次性装配全部浏览器工具（共享同一个连接）。
 pub fn browser_tools() -> Vec<Arc<dyn zex_core::tool::ErasedTool>> {
     let hub = Arc::new(BrowserHub::new());
@@ -301,7 +412,10 @@ pub fn browser_tools() -> Vec<Arc<dyn zex_core::tool::ErasedTool>> {
         Arc::new(BrowserType {
             hub: Arc::clone(&hub),
         }),
-        Arc::new(BrowserEval { hub }),
+        Arc::new(BrowserEval {
+            hub: Arc::clone(&hub),
+        }),
+        Arc::new(BrowserScreenshot { hub }),
     ]
 }
 
@@ -327,5 +441,55 @@ mod tests {
         assert_eq!(BrowserClick::RISK, Risk::Impactful);
         assert_eq!(BrowserType::RISK, Risk::Impactful);
         assert_eq!(BrowserEval::RISK, Risk::Impactful);
+        // 截图不改变页面状态，不该要审批
+        assert_eq!(BrowserScreenshot::RISK, Risk::ReadOnly);
+    }
+
+    #[test]
+    fn decodes_base64_with_padding_and_newlines() {
+        // "PNG" 的 base64 是 "UE5H"，带折行也要能解
+        assert_eq!(super::base64_decode("UE5H").unwrap(), b"PNG");
+        assert_eq!(super::base64_decode("UE5H\n").unwrap(), b"PNG");
+        // 可能被折成多行
+        assert_eq!(super::base64_decode("UE5\nH").unwrap(), b"PNG");
+    }
+
+    #[test]
+    fn rejects_garbage_base64() {
+        assert!(super::base64_decode("!!!!").is_none());
+    }
+
+    struct Ctx;
+    impl zex_core::tool::ToolCtx for Ctx {
+        fn cwd(&self) -> &std::path::Path {
+            std::path::Path::new("/tmp")
+        }
+        fn session_id(&self) -> &zex_core::SessionId {
+            static ID: std::sync::OnceLock<zex_core::SessionId> = std::sync::OnceLock::new();
+            ID.get_or_init(|| zex_core::SessionId::new("ses_test"))
+        }
+        fn resolve_path(&self, raw: &str) -> zex_core::Result<std::path::PathBuf> {
+            Ok(std::path::PathBuf::from(raw))
+        }
+    }
+
+    /// 真机：截一张图，确认落盘到 shots 目录、meta 里带上了路径。
+    ///
+    /// `cargo test -p zex-tools screenshot_lands -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn screenshot_lands_in_shots_dir() {
+        use zex_core::tool::Tool as _;
+        let hub = Arc::new(BrowserHub::new());
+        let tool = BrowserScreenshot { hub };
+        let out = tool.call(&Ctx, ShotArgs { full_page: None }).await.unwrap();
+        assert!(!out.is_error, "截图失败：{}", out.content);
+
+        let meta = out.meta.expect("结果里要带 meta，界面靠它显示图");
+        assert_eq!(meta["kind"], "image");
+        let path = meta["source"].as_str().unwrap();
+        assert!(path.contains("shots"), "应该落在 shots 目录里：{path}");
+        let size = std::fs::metadata(path).unwrap().len();
+        assert!(size > 1000, "截出来的文件太小，多半是空的：{size} 字节");
     }
 }

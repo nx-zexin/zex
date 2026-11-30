@@ -268,10 +268,16 @@ impl Browser {
     }
 
     /// 截一张 PNG（base64 编码，和 CDP 返回的一致）。
-    pub async fn screenshot(&self) -> Result<String> {
+    ///
+    /// `full_page` 为真时连滚动区一起截（`captureBeyondViewport`）——
+    /// 长文档只看首屏等于没看。
+    pub async fn screenshot(&self, full_page: bool) -> Result<String> {
         let v = self
             .cdp
-            .call("Page.captureScreenshot", json!({"format": "png"}))
+            .call(
+                "Page.captureScreenshot",
+                json!({"format": "png", "captureBeyondViewport": full_page}),
+            )
             .await?;
         v.get("data")
             .and_then(Value::as_str)

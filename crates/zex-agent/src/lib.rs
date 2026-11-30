@@ -837,7 +837,7 @@ impl Agent {
 
                 let ctx = AgentCtx::new(self.cfg.cwd.clone(), self.session.clone())
                     .with_cancel(self.cancelled.clone());
-                let (content, is_error) =
+                let (content, is_error, image) =
                     self.dispatch_gated(&ctx, call, risk, &turn, events).await;
 
                 self.emit(
@@ -847,6 +847,7 @@ impl Agent {
                         call_id: call.id.clone(),
                         ok: !is_error,
                         brief: brief(&content),
+                        image,
                     },
                     events,
                 );
@@ -1185,11 +1186,12 @@ impl Agent {
         risk: Risk,
         turn: &TurnId,
         events: Option<&mpsc::Sender<CoreEvent>>,
-    ) -> (String, bool) {
+    ) -> (String, bool, Option<String>) {
         let Some(tool) = self.tools.iter().find(|t| t.spec().name == call.name) else {
             return (
                 format!("没有名为 `{}` 的工具，请从可用工具中选择。", call.name),
                 true,
+                None,
             );
         };
         // spec 里的 risk 是静态默认值。shell 这类工具的风险取决于具体命令，
@@ -1224,7 +1226,7 @@ impl Agent {
             match verdict {
                 Verdict::Deny { reason } => {
                     self.audit(risk, &call.name, &call.arguments, "denied", &reason);
-                    return (format!("操作被拒绝：{reason}"), true);
+                    return (format!("操作被拒绝：{reason}"), true, None);
                 }
                 Verdict::Allow { by, snapshot } => {
                     if snapshot {
@@ -1266,7 +1268,7 @@ impl Agent {
                     match decision {
                         ApprovalDecision::Reject { reason: why } => {
                             self.audit(risk, &call.name, &call.arguments, "rejected", &why);
-                            return (format!("用户拒绝了该操作：{why}"), true);
+                            return (format!("用户拒绝了该操作：{why}"), true, None);
                         }
                         ApprovalDecision::Approve { remember } => {
                             // 需要二次确认的高危操作，不接受"记住"
@@ -1292,13 +1294,20 @@ impl Agent {
         };
 
         // 执行
-        let (content, is_error) = match tool.call_json(ctx, call.arguments.clone()).await {
-            Ok(out) => (out.content, out.is_error),
+        let (content, is_error, image) = match tool.call_json(ctx, call.arguments.clone()).await {
+            Ok(out) => {
+                // 工具可以在 meta 里说"把这张图给用户看"。
+                // 提取放在这一层而不是各工具自己发事件：
+                // 工具发不了 UI 事件，它们只返回数据。
+                let image = out.meta.as_ref().and_then(image_from_meta);
+                (out.content, out.is_error, image)
+            }
             Err(Error::BadArgs { tool, message }) => (
                 format!("调用 `{tool}` 的参数不合法：{message}。请检查参数后重试。"),
                 true,
+                None,
             ),
-            Err(e) => (format!("工具 `{}` 执行失败：{e}", call.name), true),
+            Err(e) => (format!("工具 `{}` 执行失败：{e}", call.name), true, None),
         };
 
         // 凭据脱敏放在最外一层：不管密钥是从 env、文件还是网络响应里来的，
@@ -1314,7 +1323,7 @@ impl Agent {
             &approved_by.as_audit_str(),
             result_brief,
         );
-        (content, is_error)
+        (content, is_error, image)
     }
 
     /// 把"记住这个授权"落库。
@@ -1406,6 +1415,22 @@ fn clean_title(raw: &str) -> String {
 }
 
 /// 工具结果的一句话摘要，供 UI 展示（不塞全文，避免 UI 卡顿）。
+/// 从工具结果的 meta 里取出"要展示的图片路径"。
+///
+/// 约定：`{"kind": "image", "source": "/abs/path.png"}`。
+/// `show_image` 和 `browser_screenshot` 都用这个形状 ——
+/// 界面那边只认这一种，多一种写法就要多一条分支。
+fn image_from_meta(meta: &serde_json::Value) -> Option<String> {
+    if meta.get("kind").and_then(serde_json::Value::as_str) != Some("image") {
+        return None;
+    }
+    meta.get("source")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn brief(content: &str) -> String {
     let first = content.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let s: String = first.chars().take(120).collect();

@@ -2822,9 +2822,11 @@ impl ChatView {
                     },
                 );
             }
-            CoreEvent::ToolCallEnd { ok, brief, .. } => {
+            CoreEvent::ToolCallEnd {
+                ok, brief, image, ..
+            } => {
                 // 并进前面那条调用；配不上就单独摆一条
-                if !merge_tool_result(&mut panel.messages, *ok, brief.clone()) {
+                if !merge_tool_result(&mut panel.messages, *ok, brief.clone(), image.clone()) {
                     push_tool_step(
                         &mut panel.messages,
                         ToolStep {
@@ -3045,7 +3047,11 @@ impl ChatView {
                 }
             }
             CoreEvent::ToolCallEnd {
-                session, ok, brief, ..
+                session,
+                ok,
+                brief,
+                image,
+                ..
             } => {
                 if !self.is_active(&session) {
                     return;
@@ -3053,7 +3059,7 @@ impl ChatView {
                 self.running_tool = None;
                 self.status = "Ready".into();
                 // 并进前面那条调用，而不是再追加一张卡
-                if !merge_tool_result(&mut self.messages, ok, brief.clone()) {
+                if !merge_tool_result(&mut self.messages, ok, brief.clone(), image.clone()) {
                     push_tool_step(
                         &mut self.messages,
                         ToolStep {
@@ -3062,9 +3068,14 @@ impl ChatView {
                             risk: String::new(),
                             result: Some(ToolOutcome { ok, output: brief }),
                             preview: None,
-                            image_src: None,
+                            image_src: image.clone(),
                         },
                     );
+                }
+                // 工具产出的图（截图、图表）在结果回来时才知道路径，
+                // 调用那一刻只能对 show_image 这类预知参数的工具提前加载
+                if let Some(src) = image {
+                    self.ensure_image(&src, cx);
                 }
                 self.sync_scroller(cx);
             }
@@ -3636,13 +3647,21 @@ fn render_preview(p: &ToolPreview, idx: usize, i: usize) -> AnyElement {
     }
 }
 
-fn merge_tool_result(items: &mut [MsgItem], ok: bool, output: String) -> bool {
+fn merge_tool_result(
+    items: &mut [MsgItem],
+    ok: bool,
+    output: String,
+    image: Option<String>,
+) -> bool {
     for item in items.iter_mut().rev() {
         if let MsgKind::ToolGroup { steps } = &mut item.kind {
             // 从后往前找第一个没结果的步骤
             for step in steps.iter_mut().rev() {
                 if step.result.is_none() {
                     step.result = Some(ToolOutcome { ok, output });
+                    // 图挂在产生它的那次调用上，而不是另起一张卡：
+                    // 用户看到的应该是"这一步跑完给了一张图"
+                    step.image_src = image;
                     return true;
                 }
             }
@@ -12218,7 +12237,9 @@ fn history_to_items(msgs: &[zex_core::Message]) -> Vec<MsgItem> {
             } => {
                 // 结果的归属靠"前面那条还没配对的调用"，不靠工具名 ——
                 // 同一轮里连着调两个 shell 时名字是重复的
-                if !merge_tool_result(&mut out, !*is_error, content.clone()) {
+                // 历史里没存"要展示的图"：那张图是运行时才产生的，
+                // 老消息回放时按纯文本处理
+                if !merge_tool_result(&mut out, !*is_error, content.clone(), None) {
                     push_tool_step(
                         &mut out,
                         ToolStep {
