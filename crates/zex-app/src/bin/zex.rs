@@ -13018,6 +13018,36 @@ fn apply_platform_font(cx: &mut App) {
 ///
 /// 一轮里可能有好几条 assistant（中间夹着工具调用），
 /// 只有最后那条带文字的是"给用户看的答案"。
+/// 聊天窗口 → 会话。
+///
+/// 有绑定用绑定，没有就派生 `im-<chat_id>`。
+///
+/// 抽成自由函数而不是挂在 `ChatView` 上：这段逻辑是双向同步的核心，
+/// 要和界面状态解耦才测得了。
+fn session_for_chat(
+    bindings: &std::collections::BTreeMap<String, String>,
+    chat_id: &str,
+) -> String {
+    bindings
+        .get(chat_id)
+        .cloned()
+        .unwrap_or_else(|| format!("im-{chat_id}"))
+}
+
+/// 会话 → 聊天窗口。`None` 表示这不是 IM 会话。
+///
+/// 派生规则是可逆的，所以没绑定过的 `im-` 会话也能反查出 chat_id ——
+/// 重启后不用恢复任何内存状态。
+fn chat_for_session(
+    bindings: &std::collections::BTreeMap<String, String>,
+    session: &str,
+) -> Option<String> {
+    if let Some((chat, _)) = bindings.iter().find(|(_, sid)| sid.as_str() == session) {
+        return Some(chat.clone());
+    }
+    session.strip_prefix("im-").map(str::to_string)
+}
+
 fn last_assistant_text(rows: &[zex_store::msg::StoredMessage]) -> Option<String> {
     rows.iter().rev().find_map(|r| match &r.message {
         zex_core::Message::Assistant { .. } => {
@@ -14023,6 +14053,53 @@ mod image_display {
             })
             .collect();
         assert_eq!(src, vec!["/home/u/.zex/shots/shot-3.png".to_string()]);
+    }
+
+    #[test]
+    fn unbound_chat_derives_its_own_session() {
+        use super::session_for_chat;
+        let none = std::collections::BTreeMap::new();
+        assert_eq!(session_for_chat(&none, "oc_abc"), "im-oc_abc");
+    }
+
+    #[test]
+    fn bound_chat_goes_to_the_chosen_session() {
+        use super::session_for_chat;
+        let mut b = std::collections::BTreeMap::new();
+        b.insert("oc_abc".to_string(), "ses_42".to_string());
+        assert_eq!(session_for_chat(&b, "oc_abc"), "ses_42");
+        // 别的群不受影响
+        assert_eq!(session_for_chat(&b, "oc_other"), "im-oc_other");
+    }
+
+    #[test]
+    fn session_maps_back_to_its_chat() {
+        use super::chat_for_session;
+        let mut b = std::collections::BTreeMap::new();
+        b.insert("oc_abc".to_string(), "ses_42".to_string());
+
+        // 绑定的会话：反查得到 chat
+        assert_eq!(chat_for_session(&b, "ses_42").as_deref(), Some("oc_abc"));
+        // 派生的会话：切前缀（重启后靠这条恢复，不依赖内存状态）
+        assert_eq!(chat_for_session(&b, "im-oc_xyz").as_deref(), Some("oc_xyz"));
+        // 普通会话：不是 IM 的，PC 上聊的不该发到手机
+        assert_eq!(chat_for_session(&b, "ses_normal"), None);
+    }
+
+    #[test]
+    fn roundtrip_holds_for_both_paths() {
+        use super::{chat_for_session, session_for_chat};
+        let mut b = std::collections::BTreeMap::new();
+        b.insert("oc_b".to_string(), "ses_99".to_string());
+
+        for chat in ["oc_a", "oc_b", "oc_c"] {
+            let sid = session_for_chat(&b, chat);
+            assert_eq!(
+                chat_for_session(&b, &sid).as_deref(),
+                Some(chat),
+                "{chat} 经 {sid} 反查应该回到自己"
+            );
+        }
     }
 
     #[test]
