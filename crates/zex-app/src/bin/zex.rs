@@ -9554,28 +9554,14 @@ impl ChatView {
         self.start_im(cfg.clone(), cx);
     }
 
-    /// 这个聊天窗口该投到哪个会话。
-    ///
-    /// 有绑定用绑定，没有就派生 `im-<chat_id>`。派生规则本身
-    /// 就是"可逆"的：从会话 id 切掉前缀就能拿回 chat_id。
+    /// 这个聊天窗口该投到哪个会话（逻辑在 [`session_for_chat`]）。
     fn session_for_chat(&self, chat_id: &str) -> String {
-        self.im_sessions
-            .get(chat_id)
-            .cloned()
-            .unwrap_or_else(|| format!("im-{chat_id}"))
+        session_for_chat(&self.im_sessions, chat_id)
     }
 
-    /// 这个会话对应哪个聊天窗口。
-    ///
-    /// 返回 `None` 表示它不是 IM 会话，PC 上聊的东西不必发到手机。
+    /// 这个会话对应哪个聊天窗口（逻辑在 [`chat_for_session`]）。
     fn chat_for_session(&self, session: &zex_core::SessionId) -> Option<String> {
-        let raw = session.as_str();
-        // 绑定的那些：反查
-        if let Some((chat, _)) = self.im_sessions.iter().find(|(_, sid)| sid.as_str() == raw) {
-            return Some(chat.clone());
-        }
-        // 派生出来的：切前缀
-        raw.strip_prefix("im-").map(str::to_string)
+        chat_for_session(&self.im_sessions, session.as_str())
     }
 
     /// IM 会话用哪个模型。
