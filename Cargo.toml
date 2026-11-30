@@ -22,6 +22,7 @@ zex-voice = { path = "crates/zex-voice" }
 zex-skill = { path = "crates/zex-skill" }
 zex-mcp = { path = "crates/zex-mcp" }
 zex-extension = { path = "crates/zex-extension" }
+zex-im = { path = "crates/zex-im" }
 
 # ─── 序列化 ───
 serde = { version = "1", features = ["derive"] }
@@ -93,6 +94,10 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = [
     "connect",
     "rustls-tls-webpki-roots",
 ] }
+
+# 飞书长连接的帧是 protobuf（pbbp2.Frame）。用 derive 而不是 .proto 文件：
+# 只有两个消息、九个字段，为它配一套 codegen 不值得。
+prost = "0.13"
 
 # ─── 存储 ───
 rusqlite = { version = "0.41", features = ["bundled", "hooks"] }

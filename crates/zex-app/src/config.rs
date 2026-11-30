@@ -114,6 +114,12 @@ pub struct FileConfig {
     /// 外观：明暗跟着谁走、用哪套主题。
     #[serde(default)]
     pub theme: ThemePrefs,
+    /// IM 渠道：键是实例名（用户可改，用来区分多个实例）。
+    ///
+    /// 空表 = 没接任何聊天平台。配置在这里而不是单独的配置文件：
+    /// 用户备份 `config.json` 就该带走全部设置，漏一个文件会让人困惑。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub im_channels: BTreeMap<String, zex_im::ChannelConfig>,
     /// 侧栏「应用」那一栏是否折叠。
     ///
     /// 存进配置而不是只记在内存里：用户收起来过一次，就是想让它一直收着，

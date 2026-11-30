@@ -728,6 +728,8 @@ enum SettingsTab {
     Mcp,
     /// 扩展（gpui-shell 脚本面板）。
     Extension,
+    /// 聊天平台（飞书等）：在外面也能用这个助理。
+    Im,
     /// 版本、路径等信息。
     About,
 }
@@ -781,6 +783,24 @@ struct ChatView {
     mode: ViewMode,
     /// 重命名会话用的输入框（侧栏内联编辑）。
     rename_input: Entity<InputState>,
+    /// 飞书配置：App ID。
+    im_app_id: Entity<InputState>,
+    /// 飞书配置：App Secret。
+    im_app_secret: Entity<InputState>,
+    /// 飞书配置：允许操作的用户 open_id，逗号或换行分隔。
+    im_allowed: Entity<InputState>,
+    /// 运行中的 IM 渠道。
+    ///
+    /// 存 `Arc<dyn ImChannel>` 而不是具体类型：界面只关心
+    /// "有几个渠道、通没通"，不关心是哪个平台。
+    im_channels: Vec<Arc<dyn zex_im::ImChannel>>,
+    /// 各渠道的连接状态，键是渠道名。
+    im_status: std::collections::BTreeMap<String, zex_im::ChannelStatus>,
+    /// IM 会话映射：飞书 chat_id → 本机会话 id。
+    ///
+    /// 同一个聊天窗口的多轮对话要落在同一个会话里，否则上下文全断，
+    /// 用户每句话都要重新自我介绍。
+    im_sessions: std::collections::BTreeMap<String, String>,
     /// 正在就地重命名的会话 id（`None` 表示没有）。
     ///
     /// 用 id 而不是 bool：菜单可以对任意一行发起重命名，
@@ -1074,6 +1094,14 @@ impl ChatView {
             cx.new(|cx| InputState::new(window, cx).placeholder("最大输出 token，留空用 8192"));
 
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("会话标题"));
+        // IM 渠道的框：常驻，进设置页时用已存的值填一遍
+        let im_app_id = cx.new(|cx| InputState::new(window, cx).placeholder("cli_ 开头的 App ID"));
+        let im_app_secret =
+            cx.new(|cx| InputState::new(window, cx).placeholder("App Secret（会明文存进配置）"));
+        let im_allowed = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("ou_xxx, ou_yyy（逗号或换行分隔，留空=谁都不许）")
+        });
         // 自动任务表单的框：常驻，打开表单时填值
         let auto_name = cx.new(|cx| InputState::new(window, cx).placeholder("给它起个名字"));
         let auto_prompt = cx.new(|cx| {
@@ -1359,6 +1387,12 @@ impl ChatView {
             queued: VecDeque::new(),
             scroller,
             rename_input,
+            im_app_id,
+            im_app_secret,
+            im_allowed,
+            im_channels: Vec::new(),
+            im_status: std::collections::BTreeMap::new(),
+            im_sessions: std::collections::BTreeMap::new(),
             renaming: None,
             running_tool: None,
             status: "Ready".into(),
@@ -3198,6 +3232,11 @@ impl ChatView {
                 turn: _,
             } => {
                 self.running_sessions.remove(session.as_str());
+                // IM 发起的会话几乎总是"后台"的：用户正在电脑前看别的
+                // 东西，话是从手机上说的。结果得回给手机
+                if self.is_im_session(&session) {
+                    self.reply_to_im(&session, cx);
+                }
                 if !self.is_active(&session) {
                     // 后台会话跑完只是刷新待办，不动当前视图 ——
                     // 但用户可能已经切走了，得让他知道那边好了
@@ -7721,12 +7760,13 @@ impl ChatView {
 
     /// 设置页：左侧分区导航，右侧内容。
     fn render_settings(&self, tab: SettingsTab, cx: &mut Context<Self>) -> AnyElement {
-        let items: [(SettingsTab, &str, &str); 6] = [
+        let items: [(SettingsTab, &str, &str); 7] = [
             (SettingsTab::Model, "模型", "provider 与默认模型"),
             (SettingsTab::Appearance, "外观", "明暗与配色"),
             (SettingsTab::Skill, "技能", "可复用的能力包"),
             (SettingsTab::Mcp, "MCP", "外部工具服务"),
             (SettingsTab::Extension, "应用", "自己写的小应用"),
+            (SettingsTab::Im, "连接", "飞书等聊天平台"),
             (SettingsTab::About, "关于", "版本与路径"),
         ];
 
@@ -7797,6 +7837,7 @@ impl ChatView {
             SettingsTab::Skill => self.render_settings_skill(cx),
             SettingsTab::Mcp => self.render_settings_mcp(cx),
             SettingsTab::Extension => self.render_settings_extension(cx),
+            SettingsTab::Im => self.render_settings_im(cx),
             SettingsTab::About => Self::render_settings_about(),
         };
 
@@ -9358,6 +9399,407 @@ impl ChatView {
 
     /// 技能页：列出已加载的技能，说明怎么新增。
     /// 扩展页：列出已安装的扩展，点开就挂到右侧面板。
+    /// 保存飞书配置并（重新）建立连接。
+    ///
+    /// 保存和连接是一件事而不是两个按钮：用户填完凭证想的就是
+    /// "让它能用"，中间多一步"还要再点一下连接"只会让人以为没生效。
+    fn connect_im(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let app_id = self.im_app_id.read(cx).value().trim().to_string();
+        let app_secret = self.im_app_secret.read(cx).value().trim().to_string();
+        // 逗号可能是中文的：用户复制粘贴时很常见，认它一下
+        let allowed: Vec<String> = self
+            .im_allowed
+            .read(cx)
+            .value()
+            .split([',', '，', '\n', ' '])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        if app_id.is_empty() || app_secret.is_empty() {
+            self.status = "App ID 和 App Secret 都要填".into();
+            cx.notify();
+            return;
+        }
+
+        let cfg = zex_im::feishu::FeishuConfig {
+            app_id: app_id.clone(),
+            app_secret,
+            allowed_users: allowed,
+            ..Default::default()
+        };
+
+        // 读-改-写：只动这一项，别把用户配的模型、主题一起抹了
+        let mut file = zex_app::config::read_file_config().unwrap_or_default();
+        file.im_channels
+            .insert("feishu".to_string(), zex_im::ChannelConfig::Feishu(cfg));
+        if let Err(e) = zex_app::config::save_file_config(&file) {
+            self.status = format!("配置保存失败：{e}");
+            cx.notify();
+            return;
+        }
+
+        let cfg = match file.im_channels.get("feishu") {
+            Some(zex_im::ChannelConfig::Feishu(c)) => c.clone(),
+            _ => {
+                self.status = "配置没写进去，请重试".into();
+                cx.notify();
+                return;
+            }
+        };
+        self.status = format!("飞书连接中（{app_id}）");
+        self.start_im(cfg, cx);
+    }
+
+    /// 渠道抛上来的事件。
+    fn on_im_event(&mut self, ev: zex_im::ImEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            zex_im::ImEvent::Status(st) => {
+                self.im_status.insert(st.channel.clone(), st);
+            }
+            zex_im::ImEvent::Message(msg) => {
+                self.dispatch_im_message(*msg, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 建连并订阅事件。
+    ///
+    /// 和"保存配置"分开：启动时也要走这条路（那时没人点按钮）。
+    fn start_im(&mut self, cfg: zex_im::feishu::FeishuConfig, cx: &mut Context<Self>) {
+        let channel = match zex_im::build(&zex_im::ChannelConfig::Feishu(cfg)) {
+            Ok(c) => c,
+            Err(e) => {
+                self.status = format!("无法启动连接：{e}");
+                cx.notify();
+                return;
+            }
+        };
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let runner = channel.clone();
+        cx.spawn(async move |_this, _cx| {
+            // run 内部自己重连，这个任务活到进程结束
+            runner.run(tx).await;
+        })
+        .detach();
+
+        self.im_channels = vec![channel];
+        self.im_status.clear();
+
+        // 渠道事件（连接状态、收到的消息）回主线程
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_this, cx| {
+            while let Some(ev) = rx.recv().await {
+                let alive = weak
+                    .update_in(cx, |this, window, cx| this.on_im_event(ev, window, cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.notify();
+    }
+
+    /// 启动时接上已配置的渠道。
+    ///
+    /// 用户配好了就希望它一直在，不该每次开程序都跑去设置页点一下。
+    fn boot_im(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = zex_app::config::read_file_config() else {
+            return;
+        };
+        let Some(zex_im::ChannelConfig::Feishu(cfg)) = file.im_channels.get("feishu") else {
+            return;
+        };
+        if cfg.app_id.trim().is_empty() || cfg.app_secret.trim().is_empty() {
+            return;
+        }
+
+        // 表单里也填上：用户进设置页看到的是现在的配置，
+        // 而不是两个空框让他重输一遍（还会以为没保存）
+        self.im_app_id
+            .update(cx, |st, cx| st.set_value(cfg.app_id.clone(), window, cx));
+        self.im_app_secret.update(cx, |st, cx| {
+            st.set_value(cfg.app_secret.clone(), window, cx)
+        });
+        self.im_allowed.update(cx, |st, cx| {
+            st.set_value(cfg.allowed_users.join(", "), window, cx)
+        });
+
+        self.start_im(cfg.clone(), cx);
+    }
+
+    /// 把一条 IM 消息变成一次对内核算的提问。
+    fn dispatch_im_message(
+        &mut self,
+        msg: zex_im::InboundMessage,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 一个聊天窗口绑一个会话：不绑的话每句话都是全新上下文，
+        // 用户得反复交代"接着刚才那个"
+        let session_id = format!("im-{}", msg.chat_id);
+        self.im_sessions
+            .insert(msg.chat_id.clone(), session_id.clone());
+
+        self.dispatch_prompt_to(
+            session_id,
+            msg.text,
+            msg.channel.clone(),
+            msg.chat_id.clone(),
+            cx,
+        );
+    }
+
+    /// 往指定会话发一句提问（IM 用）。
+    ///
+    /// 和 [`Self::dispatch_prompt`] 的区别：那个发的是"当前会话"，
+    /// 这个由调用方指定 —— IM 的会话不一定在界面上被选中。
+    fn dispatch_prompt_to(
+        &mut self,
+        session: String,
+        text: String,
+        _channel: String,
+        _chat_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let tx = self.cmd_tx.clone();
+        let model = self.selected_model.clone();
+        let mode = self.run_mode;
+        let thinking = self.thinking;
+        // 这一轮跑在后台：界面上不切过去，否则用户正在看的对话
+        // 会被一条手机发来的消息顶掉
+        self.running_sessions.insert(session.clone());
+        self.tasks = load_tasks(&self.store);
+        cx.spawn(async move |_this, _cx| {
+            let _ = tx
+                .send(UiCommand::UserPrompt {
+                    session: zex_core::SessionId::from(session),
+                    text,
+                    attachments: Vec::new(),
+                    model,
+                    mode: Some(mode),
+                    thinking: Some(thinking),
+                    // IM 来的指令没有预设范围：该问还是问，
+                    // 只是那会儿没人在电脑前（见 reply_to_im 的说明）
+                    scope: None,
+                    automation: None,
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    /// 把这一轮的结果发回 IM 渠道。
+    ///
+    /// 只在 IM 发起的那一轮结束时调用。界面上选中的会话和它没关系 ——
+    /// 手机发来的任务在后台跑，用户可能正在看别的对话。
+    fn reply_to_im(&mut self, session: &zex_core::SessionId, cx: &mut Context<Self>) {
+        // 反查这个会话是哪个聊天窗口来的
+        let Some(chat_id) = self
+            .im_sessions
+            .iter()
+            .find(|(_, sid)| sid.as_str() == session.as_str())
+            .map(|(chat, _)| chat.clone())
+        else {
+            return;
+        };
+        let Some(channel) = self.im_channels.first().cloned() else {
+            return;
+        };
+
+        // 从库里读：IM 会话不一定是界面上选中的那个，
+        // `self.messages` 里可能压根没有它
+        let Ok(rows) = self.store.load_messages(session) else {
+            return;
+        };
+        let Some(text) = last_assistant_text(&rows) else {
+            return;
+        };
+
+        cx.spawn(async move |_this, _cx| {
+            if let Err(e) = channel.send_text(&chat_id, None, &text).await {
+                tracing::warn!(error = %e, "回发到 IM 失败");
+            }
+        })
+        .detach();
+    }
+
+    /// 这个会话是不是 IM 发起的那一轮。
+    fn is_im_session(&self, session: &zex_core::SessionId) -> bool {
+        self.im_sessions
+            .values()
+            .any(|sid| sid.as_str() == session.as_str())
+    }
+
+    /// 设置页：聊天平台。
+    ///
+    /// 目前只有飞书一个渠道，但版面按「渠道列表」组织而不是写死一屏 ——
+    /// 接第二个平台时这里是加一个区块，不是重排整页。
+    fn render_settings_im(&self, cx: &mut Context<Self>) -> AnyElement {
+        let field = |label: &str, hint: &str, input: Entity<InputState>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_muted))
+                        .child(label.to_string()),
+                )
+                .child(Input::new(&input))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_dim))
+                        .child(hint.to_string()),
+                )
+        };
+
+        // 状态行：连上了显示绿的，没连上显示原因。
+        // 渠道报错时这里往往是唯一能看到原因的地方 —— 长连接的
+        // 失败不会弹窗，用户只会觉得"机器人不理我"
+        let status_row = match self.im_status.values().next() {
+            Some(st) if st.online => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(8.0)).rounded_full().bg(rgb(palette().ok)))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_muted))
+                        .child(format!("已连接（{} · {}）", st.channel, st.detail)),
+                )
+                .into_any_element(),
+            Some(st) => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(8.0)).rounded_full().bg(rgb(palette().danger)))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().danger))
+                        .child(st.detail.clone()),
+                )
+                .into_any_element(),
+            None => div()
+                .text_xs()
+                .text_color(rgb(palette().text_dim))
+                .child(if self.im_channels.is_empty() {
+                    "未连接"
+                } else {
+                    "正在连接…"
+                })
+                .into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_6()
+            .max_w(px(680.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette().text))
+                            .child("连接"),
+                    )
+                    .child(div().text_xs().text_color(rgb(palette().text_muted)).child(
+                        "把这些渠道接上之后，在外面用手机就能让它干活、看进度。\
+                                 桌面关掉时连接会断——助理跑在这台电脑上。",
+                    )),
+            )
+            // ─── 飞书 ───
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(rgb(palette().border))
+                    .bg(rgb(palette().bg_tool))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette().text))
+                                    .child("飞书"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette().text_dim))
+                                    .child("长连接，不需要公网地址"),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(rgb(palette().text_muted)).child(
+                        "在飞书开放平台建一个企业自建应用，\n\
+                                 拿到凭证填在下面；再在「事件与回调」里选\n\
+                                 「使用长连接接收事件」，订阅「接收消息」。",
+                    ))
+                    .child(field(
+                        "App ID",
+                        "应用凭证页面里 `cli_` 开头那一串",
+                        self.im_app_id.clone(),
+                    ))
+                    .child(field(
+                        "App Secret",
+                        "会明文存进 ~/.zex/config.json —— 这台电脑上其他程序读得到",
+                        self.im_app_secret.clone(),
+                    ))
+                    .child(field(
+                        "允许的用户",
+                        "只认这里列出的 open_id。留空等于谁都不许用；\
+                         新用户发消息时机器人会把他的 open_id 回给他，抄过来加进去",
+                        self.im_allowed.clone(),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(status_row)
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("im-save")
+                                    .primary()
+                                    .compact()
+                                    .label(if self.im_channels.is_empty() {
+                                        "保存并连接"
+                                    } else {
+                                        "重新连接"
+                                    })
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.connect_im(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_settings_extension(&self, cx: &mut Context<Self>) -> AnyElement {
         let dir = zex_extension::extensions_dir();
         let mut col = div()
@@ -12319,6 +12761,20 @@ fn apply_platform_font(cx: &mut App) {
 ///
 /// 带工具调用的 assistant 消息不单独展示 —— 它的内容由随后的
 /// ToolResult 承载，重复展示会让历史看起来很吵。
+/// 一组消息里最后一条有正文的模型回复。
+///
+/// 一轮里可能有好几条 assistant（中间夹着工具调用），
+/// 只有最后那条带文字的是"给用户看的答案"。
+fn last_assistant_text(rows: &[zex_store::msg::StoredMessage]) -> Option<String> {
+    rows.iter().rev().find_map(|r| match &r.message {
+        zex_core::Message::Assistant { .. } => {
+            let t = r.message.text();
+            (!t.trim().is_empty()).then_some(t)
+        }
+        _ => None,
+    })
+}
+
 fn history_to_items(msgs: &[zex_core::Message]) -> Vec<MsgItem> {
     use zex_core::Message;
     let mut out = Vec::new();
@@ -12793,6 +13249,8 @@ fn main() {
                 // 先按当前外观定一次，再挂监听 —— 否则启动瞬间会是
                 // 浅色（`Palette` 的默认值），闪一下才变深
                 apply_appearance(window.appearance(), cx);
+                // 配置里已经配好的 IM 渠道，启动就接上
+                view.update(cx, |this, cx| this.boot_im(window, cx));
                 {
                     let weak = view.downgrade();
                     // detach：订阅活到窗口本身销毁为止。不 detach 的话
