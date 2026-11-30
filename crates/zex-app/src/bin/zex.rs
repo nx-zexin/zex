@@ -7607,6 +7607,9 @@ impl ChatView {
         let view = cx.entity().downgrade();
         let tx = self.cmd_tx.clone();
         let sid_owned = sid.to_string();
+        // 聊天窗口列表在这里算好带进闭包：菜单回调只有 App，
+        // 拿不到 `&self`
+        let chats = self.im_chats();
 
         // 直接用 Button 的 dropdown_menu：DropdownButton 会额外渲染一个
         // 带箭头的半按钮，在 240px 的侧栏里占掉两倍宽度。
@@ -7617,40 +7620,65 @@ impl ChatView {
                 let sid = sid_owned.clone();
                 let view = view.clone();
                 let tx = tx.clone();
+                let chats = chats.clone();
                 move |menu, _window, _cx| {
                     let (sid_rename, view_rename) = (sid.clone(), view.clone());
                     let (sid_clear, tx_clear) = (sid.clone(), tx.clone());
                     let (sid_del, tx_del) = (sid.clone(), tx.clone());
 
-                    menu.item(PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
-                        let sid = sid_rename.clone();
-                        view_rename
-                            .update(cx, |this, cx| {
-                                // 预填当前标题，改起来省事
-                                let current = this
-                                    .sessions
-                                    .iter()
-                                    .find(|s| s.id == sid)
-                                    .map(|s| s.title.clone())
-                                    .unwrap_or_default();
-                                this.rename_input
-                                    .update(cx, |st, cx| st.set_value(current, window, cx));
-                                this.renaming = Some(sid.clone());
-                                cx.notify();
-                            })
-                            .ok();
-                    }))
-                    .separator()
-                    .item(PopupMenuItem::new("清空会话").on_click(move |_, _w, _cx| {
-                        let _ = tx_clear.try_send(UiCommand::ClearSession {
-                            session: zex_core::SessionId::from(sid_clear.clone()),
-                        });
-                    }))
-                    .item(PopupMenuItem::new("删除会话").on_click(move |_, _w, _cx| {
-                        let _ = tx_del.try_send(UiCommand::DeleteSession {
-                            session: zex_core::SessionId::from(sid_del.clone()),
-                        });
-                    }))
+                    let mut menu = menu
+                        .item(PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
+                            let sid = sid_rename.clone();
+                            view_rename
+                                .update(cx, |this, cx| {
+                                    // 预填当前标题，改起来省事
+                                    let current = this
+                                        .sessions
+                                        .iter()
+                                        .find(|s| s.id == sid)
+                                        .map(|s| s.title.clone())
+                                        .unwrap_or_default();
+                                    this.rename_input
+                                        .update(cx, |st, cx| st.set_value(current, window, cx));
+                                    this.renaming = Some(sid.clone());
+                                    cx.notify();
+                                })
+                                .ok();
+                        }))
+                        .separator()
+                        .item(PopupMenuItem::new("清空会话").on_click(move |_, _w, _cx| {
+                            let _ = tx_clear.try_send(UiCommand::ClearSession {
+                                session: zex_core::SessionId::from(sid_clear.clone()),
+                            });
+                        }))
+                        .item(PopupMenuItem::new("删除会话").on_click(move |_, _w, _cx| {
+                            let _ = tx_del.try_send(UiCommand::DeleteSession {
+                                session: zex_core::SessionId::from(sid_del.clone()),
+                            });
+                        }));
+
+                    // 关联聊天群：把这条会话接到某个飞书群（或解开）。
+                    // 一个群只连一个会话，所以点另一个群等于改绑
+                    if !chats.is_empty() {
+                        menu = menu.separator();
+                        for (chat_id, title, bound) in chats.iter() {
+                            let is_here = bound.as_deref() == Some(sid.as_str());
+                            let label = if is_here {
+                                format!("✓ 已关联：{title}")
+                            } else {
+                                format!("关联到：{title}")
+                            };
+                            let (cid, sess, v) = (chat_id.clone(), sid.clone(), view.clone());
+                            menu =
+                                menu.item(PopupMenuItem::new(label).on_click(move |_, _w, cx| {
+                                    let (cid, sess) = (cid.clone(), sess.clone());
+                                    let _ = v.update(cx, |this, cx| {
+                                        this.bind_session_to_chat(&cid, &sess, cx);
+                                    });
+                                }));
+                        }
+                    }
+                    menu
                 }
             })
             .into_any_element()
@@ -9803,32 +9831,64 @@ impl ChatView {
     /// 绑了之后两边就是同一段对话：飞书里说的话进这个会话，
     /// 这个会话在 PC 上说的话也发到那个群。
     fn toggle_chat_binding(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        // 设置页那个按钮：拿当前选中的会话去绑/解
+        let sid = self.active_session.clone();
+        self.bind_session_to_chat(chat_id, &sid, cx);
+    }
+
+    /// 把某条会话绑到某个聊天窗口；已经绑在它上面就解开。
+    ///
+    /// 两个入口都走这里：设置页那个按钮（用当前会话）和会话右键菜单
+    /// （用那一行的会话）。分成两份实现的话，两边的合并/解绑逻辑
+    /// 迟早会漂移。
+    fn bind_session_to_chat(&mut self, chat_id: &str, session_id: &str, cx: &mut Context<Self>) {
         let mut file = zex_app::config::read_file_config().unwrap_or_default();
         let Some(zex_im::ChannelConfig::Feishu(cfg)) = file.im_channels.get_mut("feishu") else {
-            self.status = "先填凭证并连接，再绑定会话".into();
+            self.status = "先填凭证并连接，再关联聊天群".into();
             cx.notify();
             return;
         };
 
-        if cfg.bindings.remove(chat_id).is_some() {
+        // 点自己 = 解绑；点别的群 = 改绑（一个群只连一个会话）
+        let already_here = cfg
+            .bindings
+            .get(chat_id)
+            .is_some_and(|bound| bound == session_id);
+
+        if already_here {
+            cfg.bindings.remove(chat_id);
             self.im_sessions.remove(chat_id);
-            self.status = format!("已解绑 {chat_id}");
+            self.status = format!("已解除关联（{chat_id}）");
         } else {
-            let sid = self.active_session.clone();
-            cfg.bindings.insert(chat_id.to_string(), sid.clone());
-            self.im_sessions.insert(chat_id.to_string(), sid.clone());
+            cfg.bindings
+                .insert(chat_id.to_string(), session_id.to_string());
+            self.im_sessions
+                .insert(chat_id.to_string(), session_id.to_string());
+
+            // 这条会话绑了别的群时，先把旧的解开：一个会话也只连一个群。
+            // 不清理的话，两个群的消息会同时灌进同一个会话
+            let stale: Vec<String> = cfg
+                .bindings
+                .iter()
+                .filter(|(c, sid)| *c != chat_id && sid.as_str() == session_id)
+                .map(|(c, _)| c.clone())
+                .collect();
+            for old in stale {
+                cfg.bindings.remove(&old);
+                self.im_sessions.remove(&old);
+            }
 
             // 绑定前飞书的消息落在 `im-<chat_id>` 里，那些历史不该
             // 留在侧栏上冒充另一个群 —— 并进来，然后把空壳删掉
-            let mut msg = format!("已把这个群绑到会话「{sid}」");
+            let mut msg = format!("已关联到会话「{session_id}」");
             let derived = format!("im-{chat_id}");
-            if derived != sid {
+            if derived != session_id {
                 let from = zex_core::SessionId::from(derived.as_str());
                 if self.store.get_session(&from).ok().flatten().is_some() {
-                    let to = zex_core::SessionId::from(sid.as_str());
+                    let to = zex_core::SessionId::from(session_id);
                     match self.store.merge_session(&from, &to) {
-                        Ok(n) => msg = format!("已绑到会话「{sid}」，并入 {n} 条历史消息"),
-                        Err(e) => msg = format!("绑定成功，但历史合并失败：{e}"),
+                        Ok(n) => msg = format!("已关联到会话「{session_id}」，并入 {n} 条历史消息"),
+                        Err(e) => msg = format!("关联成功，但历史合并失败：{e}"),
                     }
                     self.reload_session_list();
                 }
@@ -9837,7 +9897,7 @@ impl ChatView {
         }
 
         if let Err(e) = zex_app::config::save_file_config(&file) {
-            self.status = format!("绑定保存失败：{e}");
+            self.status = format!("关联保存失败：{e}");
         }
         cx.notify();
     }
