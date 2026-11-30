@@ -800,6 +800,9 @@ struct ChatView {
     ///
     /// 同一个聊天窗口的多轮对话要落在同一个会话里，否则上下文全断，
     /// 用户每句话都要重新自我介绍。
+    ///
+    /// 值是配置里**用户绑定的**会话；没绑定过的不在这里，
+    /// 走 `im-<chat_id>` 的自动派生（见 [`Self::session_for_chat`]）。
     im_sessions: std::collections::BTreeMap<String, String>,
     /// 正在就地重命名的会话 id（`None` 表示没有）。
     ///
@@ -2530,6 +2533,11 @@ impl ChatView {
         images: Vec<zex_core::message::ImageRef>,
         cx: &mut Context<Self>,
     ) {
+        // 先同步到绑定的群：手机上能看到电脑端在问什么
+        self.echo_to_im(
+            &zex_core::SessionId::from(self.active_session.as_str()),
+            &text,
+        );
         let tx = self.cmd_tx.clone();
         let session = self.active_session.clone();
         let selected_model = self.selected_model.clone();
@@ -9423,12 +9431,18 @@ impl ChatView {
             return;
         }
 
-        let cfg = zex_im::feishu::FeishuConfig {
+        let mut cfg = zex_im::feishu::FeishuConfig {
             app_id: app_id.clone(),
             app_secret,
             allowed_users: allowed,
             ..Default::default()
         };
+        // 表单里没有绑定这一项，重新保存凭证时别把已有的绑定抹掉
+        if let Some(zex_im::ChannelConfig::Feishu(old)) =
+            zex_app::config::read_file_config().and_then(|f| f.im_channels.get("feishu").cloned())
+        {
+            cfg.bindings = old.bindings;
+        }
 
         // 读-改-写：只动这一项，别把用户配的模型、主题一起抹了
         let mut file = zex_app::config::read_file_config().unwrap_or_default();
@@ -9524,6 +9538,10 @@ impl ChatView {
             allowed = cfg.allowed_users.len(),
             "启动时接上已配置的 IM 渠道"
         );
+        // 绑定关系载入内存：双向同步全靠它。改配置后要重启或点
+        // 「重新连接」才会重读 —— 和凭证同一个生命周期
+        self.im_sessions = cfg.bindings.clone();
+
         self.im_app_id
             .update(cx, |st, cx| st.set_value(cfg.app_id.clone(), window, cx));
         self.im_app_secret.update(cx, |st, cx| {
@@ -9534,6 +9552,30 @@ impl ChatView {
         });
 
         self.start_im(cfg.clone(), cx);
+    }
+
+    /// 这个聊天窗口该投到哪个会话。
+    ///
+    /// 有绑定用绑定，没有就派生 `im-<chat_id>`。派生规则本身
+    /// 就是"可逆"的：从会话 id 切掉前缀就能拿回 chat_id。
+    fn session_for_chat(&self, chat_id: &str) -> String {
+        self.im_sessions
+            .get(chat_id)
+            .cloned()
+            .unwrap_or_else(|| format!("im-{chat_id}"))
+    }
+
+    /// 这个会话对应哪个聊天窗口。
+    ///
+    /// 返回 `None` 表示它不是 IM 会话，PC 上聊的东西不必发到手机。
+    fn chat_for_session(&self, session: &zex_core::SessionId) -> Option<String> {
+        let raw = session.as_str();
+        // 绑定的那些：反查
+        if let Some((chat, _)) = self.im_sessions.iter().find(|(_, sid)| sid.as_str() == raw) {
+            return Some(chat.clone());
+        }
+        // 派生出来的：切前缀
+        raw.strip_prefix("im-").map(str::to_string)
     }
 
     /// IM 会话用哪个模型。
@@ -9553,9 +9595,7 @@ impl ChatView {
     ) {
         // 一个聊天窗口绑一个会话：不绑的话每句话都是全新上下文，
         // 用户得反复交代"接着刚才那个"
-        let session_id = format!("im-{}", msg.chat_id);
-        self.im_sessions
-            .insert(msg.chat_id.clone(), session_id.clone());
+        let session_id = self.session_for_chat(&msg.chat_id);
 
         // 必须先落库：`tasks` 表对 `sessions` 有外键，没有这一行的话
         // 任务建不出来，而且失败是**静默的** —— 用户只会看到界面
@@ -9644,13 +9684,8 @@ impl ChatView {
     /// 只在 IM 发起的那一轮结束时调用。界面上选中的会话和它没关系 ——
     /// 手机发来的任务在后台跑，用户可能正在看别的对话。
     fn reply_to_im(&mut self, session: &zex_core::SessionId) {
-        // 反查这个会话是哪个聊天窗口来的
-        let Some(chat_id) = self
-            .im_sessions
-            .iter()
-            .find(|(_, sid)| sid.as_str() == session.as_str())
-            .map(|(chat, _)| chat.clone())
-        else {
+        // 这个会话绑了群、或者是 im- 派生的，都算"要同步到手机"
+        let Some(chat_id) = self.chat_for_session(session) else {
             return;
         };
         let Some(channel) = self.im_channels.first().cloned() else {
@@ -9671,11 +9706,85 @@ impl ChatView {
         channel.send_text(chat_id, text);
     }
 
-    /// 这个会话是不是 IM 发起的那一轮。
+    /// 列出所有跟你打过交道的聊天窗口。
+    ///
+    /// 两个来源合并：配置里绑定过的（`im_sessions`），和自动派生出来的
+    /// （数据库里 `im-%` 那些）。绑过的会话 id 不带前缀，所以不能只靠
+    /// 查库。
+    fn im_chats(&self) -> Vec<(String, String, Option<String>)> {
+        let mut out: Vec<(String, String, Option<String>)> = Vec::new();
+
+        for (chat, sid) in &self.im_sessions {
+            let title = self
+                .store
+                .get_session(&zex_core::SessionId::from(sid.as_str()))
+                .ok()
+                .flatten()
+                .map(|s| s.title)
+                .unwrap_or_else(|| sid.clone());
+            out.push((chat.clone(), title, Some(sid.clone())));
+        }
+
+        for ses in self.store.list_im_sessions().unwrap_or_default() {
+            let chat = ses.id.as_str().trim_start_matches("im-").to_string();
+            if out.iter().any(|(c, _, _)| *c == chat) {
+                continue;
+            }
+            out.push((chat, ses.title, None));
+        }
+        out
+    }
+
+    /// 把某个聊天窗口绑到当前选中的会话（或解绑）。
+    ///
+    /// 绑了之后两边就是同一段对话：飞书里说的话进这个会话，
+    /// 这个会话在 PC 上说的话也发到那个群。
+    fn toggle_chat_binding(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        let mut file = zex_app::config::read_file_config().unwrap_or_default();
+        let Some(zex_im::ChannelConfig::Feishu(cfg)) = file.im_channels.get_mut("feishu") else {
+            self.status = "先填凭证并连接，再绑定会话".into();
+            cx.notify();
+            return;
+        };
+
+        if cfg.bindings.remove(chat_id).is_some() {
+            self.im_sessions.remove(chat_id);
+            self.status = format!("已解绑 {chat_id}");
+        } else {
+            let sid = self.active_session.clone();
+            cfg.bindings.insert(chat_id.to_string(), sid.clone());
+            self.im_sessions.insert(chat_id.to_string(), sid.clone());
+            self.status = format!("已把这个群绑到会话「{}」", sid);
+        }
+
+        if let Err(e) = zex_app::config::save_file_config(&file) {
+            self.status = format!("绑定保存失败：{e}");
+        }
+        cx.notify();
+    }
+
+    /// 把 PC 上说的话同步到绑定的聊天窗口。
+    ///
+    /// 不加这一步，手机上只看到模型的回答，看不出在回答什么 ——
+    /// 双向同步的意义就是两端看到同一段对话。
+    ///
+    /// 只从 [`Self::dispatch_prompt`] 调用，**不从 IM 那条路径调**：
+    /// 飞书来的消息再回显一次，群里就会出现两条一样的。
+    fn echo_to_im(&self, session: &zex_core::SessionId, text: &str) {
+        let Some(chat_id) = self.chat_for_session(session) else {
+            return;
+        };
+        let Some(channel) = self.im_channels.first().cloned() else {
+            return;
+        };
+        // 标出来源：群里可能不止一个人，"这句话是从电脑上说的"
+        // 是个有用的信息
+        channel.send_text(chat_id, format!("🖥️ {text}"));
+    }
+
+    /// 这个会话是不是要同步到 IM。
     fn is_im_session(&self, session: &zex_core::SessionId) -> bool {
-        self.im_sessions
-            .values()
-            .any(|sid| sid.as_str() == session.as_str())
+        self.chat_for_session(session).is_some()
     }
 
     /// 设置页：聊天平台。
@@ -9839,9 +9948,8 @@ impl ChatView {
                     ),
             )
             .child({
-                // 已绑定的聊天：用户问"哪个会话是哪个群"时，这里直接能看到。
-                // 会话 id 就是 `im-` + chat_id，所以把前缀切掉就是 chat_id
-                let bound = self.store.list_im_sessions().unwrap_or_default();
+                // 每个聊天窗口一行：现在绑到哪个会话、要不要绑
+                let chats = self.im_chats();
                 let mut card = div()
                     .flex()
                     .flex_col()
@@ -9861,43 +9969,82 @@ impl ChatView {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette().text))
-                                    .child("已绑定的聊天"),
+                                    .child("聊天窗口"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(palette().text_dim))
-                                    .child(format!("{} 个", bound.len())),
+                                    .child(format!("{} 个", chats.len())),
                             ),
-                    );
+                    )
+                    .child(div().text_xs().text_color(rgb(palette().text_muted)).child(
+                        "绑到会话之后两边就是同一段对话：飞书里说的进这个会话，\
+                                 这个会话在电脑上说的也发到那个群。不绑的群各自独立。",
+                    ));
 
-                if bound.is_empty() {
+                if chats.is_empty() {
                     card = card.child(
                         div()
                             .text_xs()
                             .text_color(rgb(palette().text_muted))
-                            .child("还没有。在飞书里给机器人发一句话就会建一条。"),
+                            .child("还没有。在飞书里给机器人发一句话就会出现。"),
                     );
                 }
-                for ses in bound {
-                    let chat_id = ses.id.as_str().trim_start_matches("im-").to_string();
+
+                for (chat_id, title, bound) in chats {
+                    let is_bound = bound.is_some();
+                    let label = if is_bound {
+                        "解绑"
+                    } else {
+                        "绑到当前会话"
+                    };
+                    let head = if is_bound {
+                        title.clone()
+                    } else {
+                        format!("{title}（独立会话）")
+                    };
                     card = card.child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_0p5()
-                            .py_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(palette().text))
-                                    .child(ses.title),
-                            )
+                            .gap_1()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(rgb(palette().border_soft))
+                            .child(div().text_xs().text_color(rgb(palette().text)).child(head))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(palette().text_dim))
                                     .child(format!("chat_id: {chat_id}")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new(ElementId::Name(
+                                            format!("im-bind-{chat_id}").into(),
+                                        ))
+                                        .compact()
+                                        .label(label)
+                                        .on_click(
+                                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                                this.toggle_chat_binding(&chat_id, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(rgb(palette().text_dim)).child(
+                                            if is_bound {
+                                                "绑定中".to_string()
+                                            } else {
+                                                format!("当前会话：{}", self.active_session)
+                                            },
+                                        ),
+                                    ),
                             ),
                     );
                 }

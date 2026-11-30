@@ -57,6 +57,17 @@ pub struct FeishuConfig {
     /// 默认要。群里别人聊自己的事，机器人插嘴是最讨厌的行为。
     #[serde(default = "default_true")]
     pub require_mention_in_group: bool,
+    /// 群 → 会话的绑定：`chat_id -> session_id`。
+    ///
+    /// 一个群绑一个会话，绑了之后两边就是**同一段对话**：
+    ///
+    /// - 飞书里说的话进这个会话；
+    /// - 这个会话在 PC 上说的话，也会发到这个群。
+    ///
+    /// 不绑的群仍然能用，只是各自走 `im-<chat_id>` 的独立会话
+    /// （手机说什么就是什么，PC 上看不到）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bindings: std::collections::BTreeMap<String, String>,
 }
 
 fn default_true() -> bool {
@@ -71,6 +82,7 @@ impl Default for FeishuConfig {
             allowed_users: Vec::new(),
             domain: None,
             require_mention_in_group: true,
+            bindings: std::collections::BTreeMap::new(),
         }
     }
 }
