@@ -368,6 +368,26 @@ fn image_src_for(name: &str, args: &serde_json::Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// 从历史工具结果的文本里把截图路径找回来。
+///
+/// `browser_screenshot` 的路径不在参数里 —— 那是运行时才生成的，
+/// 参数只有 `{"full_page":true}`。所以重开会话后卡片上就没了图，
+/// 只剩一句"已保存到某处"。路径本身在输出第一行，按
+/// [`zex_tools::browser::SHOT_SAVED_PREFIX`] 这个约定取出来。
+fn image_src_from_tool_result(name: Option<&str>, content: &str) -> Option<String> {
+    // 限定工具名：别的工具输出里碰巧出现同样的话，不该被当成图。
+    // 名字缺失时放行 —— 前缀足够特殊，误判概率可以忽略。
+    if !matches!(name, Some("browser_screenshot") | None) {
+        return None;
+    }
+    let rest = content.strip_prefix(zex_tools::browser::SHOT_SAVED_PREFIX)?;
+    let path = rest.lines().next()?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    Some(path.to_string())
+}
+
 /// 从一串消息里收集所有要展示的图片源。
 fn collect_image_sources(items: &[MsgItem]) -> Vec<String> {
     let mut out = Vec::new();
@@ -12373,13 +12393,18 @@ fn history_to_items(msgs: &[zex_core::Message]) -> Vec<MsgItem> {
                 }
             }
             Message::Tool {
-                content, is_error, ..
+                content,
+                is_error,
+                name,
+                ..
             } => {
                 // 结果的归属靠"前面那条还没配对的调用"，不靠工具名 ——
                 // 同一轮里连着调两个 shell 时名字是重复的
-                // 历史里没存"要展示的图"：那张图是运行时才产生的，
-                // 老消息回放时按纯文本处理
-                if !merge_tool_result(&mut out, !*is_error, content.clone(), None) {
+                //
+                // 图是运行时才产生的，历史里只留了文本；路径从输出
+                // 第一行按约定捞回来，否则重开会话截图就变成一句话
+                let image = image_src_from_tool_result(name.as_deref(), content);
+                if !merge_tool_result(&mut out, !*is_error, content.clone(), image.clone()) {
                     push_tool_step(
                         &mut out,
                         ToolStep {
@@ -12391,7 +12416,7 @@ fn history_to_items(msgs: &[zex_core::Message]) -> Vec<MsgItem> {
                                 output: content.clone(),
                             }),
                             preview: None,
-                            image_src: None,
+                            image_src: image,
                         },
                     );
                 }
@@ -13162,6 +13187,84 @@ mod image_display {
         // 别的工具即使参数里有 source 也不该被当成图片
         assert!(image_src_for("web_fetch", &args).is_none());
         assert!(image_src_for("shell", &args).is_none());
+    }
+
+    #[test]
+    fn shot_path_comes_back_from_history() {
+        use super::image_src_from_tool_result;
+        // 真实的输出形态：第一行是路径，后面还有提示
+        let out = "截图已保存并显示在对话里：/home/adam/.zex/shots/shot-1.png\n\
+                   用户能直接看到，不用再描述画面内容。";
+        assert_eq!(
+            image_src_from_tool_result(Some("browser_screenshot"), out).as_deref(),
+            Some("/home/adam/.zex/shots/shot-1.png")
+        );
+    }
+
+    #[test]
+    fn truncated_shot_still_yields_its_path() {
+        use super::image_src_from_tool_result;
+        // 截断说明是第二段，不能把路径那行挤掉
+        let out = "截图已保存并显示在对话里：/tmp/a.png\n\n\
+                   注意：页面总高 33657px，只截了前 8000px。";
+        assert_eq!(
+            image_src_from_tool_result(Some("browser_screenshot"), out).as_deref(),
+            Some("/tmp/a.png")
+        );
+    }
+
+    #[test]
+    fn other_tools_do_not_grow_images() {
+        use super::image_src_from_tool_result;
+        let out = "截图已保存并显示在对话里：/tmp/a.png";
+        // 名字对不上就不认：别的工具输出里出现同样的话不该被当成图
+        assert!(image_src_from_tool_result(Some("shell"), out).is_none());
+        // 没有前缀的普通输出
+        assert!(image_src_from_tool_result(Some("browser_screenshot"), "ok").is_none());
+        // 前缀后是空的
+        assert!(
+            image_src_from_tool_result(Some("browser_screenshot"), "截图已保存并显示在对话里：")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn replaying_history_keeps_the_screenshot() {
+        use super::history_to_items;
+        // 一条调用 + 一条结果，走和真实加载一样的路径
+        let msgs = vec![
+            zex_core::Message::Assistant {
+                content: vec![zex_core::Part::Text {
+                    text: "截好了".into(),
+                }],
+                tool_calls: vec![zex_core::ToolCall {
+                    id: zex_core::ToolCallId::new("c1"),
+                    name: "browser_screenshot".into(),
+                    arguments: serde_json::json!({"full_page": true}),
+                }],
+            },
+            zex_core::Message::Tool {
+                call_id: zex_core::ToolCallId::new("c1"),
+                name: Some("browser_screenshot".into()),
+                content: format!(
+                    "{}~/.zex/shots/shot-9.png\n用户能直接看到。",
+                    zex_tools::browser::SHOT_SAVED_PREFIX
+                ),
+                is_error: false,
+            },
+        ];
+        let items = history_to_items(&msgs);
+        let src: Vec<String> = items
+            .iter()
+            .flat_map(|m| match &m.kind {
+                super::MsgKind::ToolGroup { steps } => steps
+                    .iter()
+                    .filter_map(|s| s.image_src.clone())
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(src, vec!["~/.zex/shots/shot-9.png".to_string()]);
     }
 
     #[test]

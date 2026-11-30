@@ -285,6 +285,14 @@ impl Tool for BrowserEval {
     }
 }
 
+/// 截图结果的开头约定。
+///
+/// 历史回放时图片路径只存在工具输出文本里（`Message::Tool` 没有
+/// 存 meta 的字段），所以这句话成了一个契约：`zex-app` 靠它把
+/// 老会话里的截图重新认出来。改这句话 = 之前的会话不再显示图，
+/// 要改就两边一起改。
+pub const SHOT_SAVED_PREFIX: &str = "截图已保存并显示在对话里：";
+
 /// `browser_screenshot` 的参数。
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ShotArgs {
@@ -325,7 +333,7 @@ impl Tool for BrowserScreenshot {
 
         let path = save_shot(&bytes)?;
         let mut text = format!(
-            "截图已保存并显示在对话里：{}\n用户能直接看到，不用再描述画面内容。",
+            "{SHOT_SAVED_PREFIX}{}\n用户能直接看到，不用再描述画面内容。",
             path.display()
         );
         if shot.truncated {
