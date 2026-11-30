@@ -796,12 +796,14 @@ struct ChatView {
     im_channels: Vec<Arc<dyn zex_im::ImChannel>>,
     /// 各渠道的连接状态，键是渠道名。
     im_status: std::collections::BTreeMap<String, zex_im::ChannelStatus>,
-    /// 见过的聊天窗口（哪怕还没绑定）。
+    /// 见过的聊天地址（哪怕还没绑定）：地址 → 给人看的标签。
     ///
-    /// 设置页要靠它把"发过消息但没关联"的群列出来 —— 不然用户
-    /// 只知道机器人在某个群里不吭声，不知道是哪个群、更不知道 id。
+    /// 两种地址都算：群的 `chat_id`（`oc_…`）和个人的 `open_id`（`ou_…`）。
+    /// 私聊时两者都能定位到同一个人，但用户手上往往只有 open_id ——
+    /// 邀请他绑定的时候要把这个 id 报出来。
+    ///
     /// 只存在内存里：重启后重新发一条消息就又有了。
-    im_seen_chats: std::collections::BTreeSet<String>,
+    im_seen_chats: std::collections::BTreeMap<String, String>,
     /// IM 会话映射：飞书 chat_id → 本机会话 id。
     ///
     /// 同一个聊天窗口的多轮对话要落在同一个会话里，否则上下文全断，
@@ -1402,7 +1404,7 @@ impl ChatView {
             im_channels: Vec::new(),
             im_status: std::collections::BTreeMap::new(),
             im_sessions: std::collections::BTreeMap::new(),
-            im_seen_chats: std::collections::BTreeSet::new(),
+            im_seen_chats: std::collections::BTreeMap::new(),
             renaming: None,
             running_tool: None,
             status: "Ready".into(),
@@ -9612,15 +9614,31 @@ impl ChatView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 先记下来：设置页要知道"这个群存在，但还没关联"
-        self.im_seen_chats.insert(msg.chat_id.clone());
+        // 先记下来：设置页要知道"这个地址存在，但还没关联"。
+        //
+        // 群聊记 chat_id（能让整个群进一个会话）；私聊记 open_id ——
+        // 单聊的 chat_id 用户根本看不到，他手上只有自己的 open_id。
+        let addr = if msg.is_group {
+            msg.chat_id.clone()
+        } else {
+            msg.user_id.clone()
+        };
+        let label = if msg.is_group {
+            msg.chat_name.clone().unwrap_or_else(|| "群聊".into())
+        } else {
+            format!(
+                "私聊 · {}",
+                msg.user_id.chars().take(12).collect::<String>()
+            )
+        };
+        self.im_seen_chats.insert(addr, label);
 
         // 没有绑定就**不执行**。
         //
         // 以前这里会自动派生一个 `im-<chat_id>` 会话，结果是每来一个
         // 新群，侧栏就多一条 —— 用户明说过不要这种隐式创建：
         // 群和会话是"手工配对"的关系，配了才通，没配就提示去配。
-        let Some(session_id) = self.im_sessions.get(&msg.chat_id).cloned() else {
+        let Some(session_id) = self.resolve_im_session(&msg) else {
             self.hint_unbound_chat(&msg);
             cx.notify();
             return;
@@ -9815,13 +9833,13 @@ impl ChatView {
             out.push((chat.clone(), title, Some(sid.clone())));
         }
 
-        // 发过消息但还没绑定的群：没有它，用户在设置页根本看不到
+        // 发过消息但还没绑定的地址：没有它，用户在设置页根本看不到
         // 该配哪个 —— 机器人不吭声，而列表里空空如也
-        for chat in &self.im_seen_chats {
-            if out.iter().any(|(c, _, _)| c == chat) {
+        for (addr, label) in &self.im_seen_chats {
+            if out.iter().any(|(c, _, _)| c == addr) {
                 continue;
             }
-            out.push((chat.clone(), "（还没关联会话）".into(), None));
+            out.push((addr.clone(), format!("{label}（还没关联会话）"), None));
         }
         out
     }
@@ -9937,6 +9955,18 @@ impl ChatView {
         channel.send_text(chat_id, text);
     }
 
+    /// 这条消息该进哪个会话。
+    ///
+    /// 两级：先按**会话**（`chat_id`）找，再按**人**（`open_id`）找。
+    ///
+    /// 为什么允许绑到个人：私聊场景里用户手上只有自己的 open_id
+    /// （设置页的白名单里就是这个），根本拿不到单聊的 chat_id。
+    /// 群聊绑 chat_id 更合理 —— 整个群进一个会话；绑到人则意味着
+    /// "这个人在哪儿说话都进同一个会话"。
+    fn resolve_im_session(&self, msg: &zex_im::InboundMessage) -> Option<String> {
+        resolve_im_session(&self.im_sessions, &msg.chat_id, &msg.user_id)
+    }
+
     /// 有人在一个"还没关联会话"的群里说话了：告诉他怎么关联。
     ///
     /// 必须回一句，否则用户看到的现象就是"机器人不理我" ——
@@ -9946,12 +9976,19 @@ impl ChatView {
             return;
         };
         let name = msg.chat_name.as_deref().unwrap_or("这个聊天");
+        // 群聊给 chat_id，私聊给 open_id：私聊的 chat_id 用户看不到，
+        // 报一个他没法对照的 id 等于没报
+        let addr = if msg.is_group {
+            msg.chat_id.as_str()
+        } else {
+            msg.user_id.as_str()
+        };
         let text = format!(
             "「{name}」还没有关联到任何 Zex 会话，所以我没有执行。\n\n\
-             到电脑上：设置 → 连接 → 聊天窗口，把这一行绑到一个会话：\n\
-             {}\n\n\
-             绑好之后在这里说话就会进那个会话，电脑上也能看到。",
-            msg.chat_id
+             到电脑上：设置 → 连接 → 聊天窗口，或者在那条会话的「⋯」菜单里\
+             选「关联到」，把它填进去：\n\
+             {addr}\n\n\
+             绑好之后在这里说话就会进那个会话，电脑上也能看到。"
         );
         channel.send_text(msg.chat_id.clone(), text);
         tracing::info!(chat_id = %msg.chat_id, "收到未关联会话的群消息，已回复绑定指引");
@@ -13227,6 +13264,31 @@ fn approval_notice(req: &ApprovalRequest) -> String {
     )
 }
 
+/// 一条消息该进哪个会话。
+///
+/// 先按**会话**（`chat_id`）找，再按**人**（`open_id`）找。
+///
+/// 两级而不是一级，是因为两种绑定各有各的用处：
+///
+/// - 绑 `chat_id`（`oc_…`）：整个群进一个会话，群里谁说话都算；
+/// - 绑 `open_id`（`ou_…`）：这个人不管在哪个群、还是私聊，
+///   都进同一个会话。
+///
+/// 私聊场景必须支持后者 —— 单聊的 `chat_id` 用户根本拿不到，
+/// 他手上只有自己的 `open_id`（设置页白名单里那个）。
+///
+/// 会话优先：同一段对话如果既按群又按人配了，群更具体。
+fn resolve_im_session(
+    bindings: &std::collections::BTreeMap<String, String>,
+    chat_id: &str,
+    user_id: &str,
+) -> Option<String> {
+    bindings
+        .get(chat_id)
+        .or_else(|| bindings.get(user_id))
+        .cloned()
+}
+
 /// 会话 → 聊天窗口。`None` 表示这个会话没关联任何群。
 ///
 /// 只查绑定表：群和会话是手工配对的关系，没有"隐式归属"这回事。
@@ -14245,6 +14307,61 @@ mod image_display {
             })
             .collect();
         assert_eq!(src, vec!["/home/u/.zex/shots/shot-3.png".to_string()]);
+    }
+
+    #[test]
+    fn chat_id_binding_wins_over_open_id() {
+        use super::resolve_im_session;
+        let mut b = std::collections::BTreeMap::new();
+        b.insert("oc_group1".into(), "ses_group".into());
+        b.insert("ou_me".into(), "ses_me".into());
+
+        // 群里说话：群绑了就用群（整个群进一个会话）
+        assert_eq!(
+            resolve_im_session(&b, "oc_group1", "ou_someone").as_deref(),
+            Some("ses_group")
+        );
+        // 私聊：没有 chat 绑定，退到人
+        assert_eq!(
+            resolve_im_session(&b, "oc_private_x", "ou_me").as_deref(),
+            Some("ses_me")
+        );
+        // 都对不上：没有隐式归属
+        assert_eq!(resolve_im_session(&b, "oc_other", "ou_stranger"), None);
+    }
+
+    #[test]
+    fn open_id_alone_is_enough() {
+        // 用户手上只有自己的 open_id（白名单里那个），
+        // 单聊的 chat_id 他根本看不到 —— 这种绑定必须能用
+        use super::resolve_im_session;
+        let mut b = std::collections::BTreeMap::new();
+        b.insert("ou_e64050b69f05685bb8a301d2445146f1".into(), "ses_a".into());
+        assert_eq!(
+            resolve_im_session(&b, "oc_whatever", "ou_e64050b69f05685bb8a301d2445146f1").as_deref(),
+            Some("ses_a")
+        );
+    }
+
+    #[test]
+    fn two_sessions_two_addresses() {
+        // A 会话绑人、B 会话绑群，互不干扰
+        use super::{chat_for_session, resolve_im_session};
+        let mut b = std::collections::BTreeMap::new();
+        b.insert("ou_me".into(), "ses_a".into());
+        b.insert("oc_group".into(), "ses_b".into());
+
+        assert_eq!(
+            resolve_im_session(&b, "oc_dm", "ou_me").as_deref(),
+            Some("ses_a")
+        );
+        assert_eq!(
+            resolve_im_session(&b, "oc_group", "ou_other").as_deref(),
+            Some("ses_b")
+        );
+        // 反向也对得上
+        assert_eq!(chat_for_session(&b, "ses_a").as_deref(), Some("ou_me"));
+        assert_eq!(chat_for_session(&b, "ses_b").as_deref(), Some("oc_group"));
     }
 
     #[test]

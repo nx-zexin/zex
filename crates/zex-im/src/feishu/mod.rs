@@ -445,10 +445,19 @@ impl FeishuChannel {
     }
 
     /// 发一条文本。
-    async fn post_text(&self, chat_id: &str, text: &str) -> Result<()> {
+    async fn post_text(&self, target: &str, text: &str) -> Result<()> {
         let token = self.token().await?;
+        // 收件人可以是"会话"也可以是"某个人"，飞书用**不同的 id 类型**区分：
+        //   oc_… = chat_id（群聊、单聊会话）
+        //   ou_… = open_id（用户）
+        // 写死成 chat_id 的话，绑到某个人的会话永远发不出去。
+        let id_type = if target.starts_with("ou_") {
+            "open_id"
+        } else {
+            "chat_id"
+        };
         let url = format!(
-            "{}/open-apis/im/v1/messages?receive_id_type=chat_id",
+            "{}/open-apis/im/v1/messages?receive_id_type={id_type}",
             self.cfg.base()
         );
         // content 必须是**字符串化的 JSON**，这是飞书的格式要求
@@ -458,7 +467,7 @@ impl FeishuChannel {
             .post(&url)
             .bearer_auth(token)
             .json(&serde_json::json!({
-                "receive_id": chat_id,
+                "receive_id": target,
                 "msg_type": "text",
                 "content": content,
             }))

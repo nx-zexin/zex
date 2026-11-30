@@ -166,13 +166,18 @@ pub trait ImChannel: Send + Sync {
 
     /// 发一条文本。不阻塞调用线程。
     ///
+    /// `target` 是这个渠道的**收件地址**：可能是会话（飞书的 `oc_…`），
+    /// 也可能是某个人（`ou_…`）。上层的绑定表两种都允许，具体怎么
+    /// 发由实现自己按格式判断 —— 让上层去分辨"这是群还是人"
+    /// 等于把平台细节漏出去了。
+    ///
     /// 取 `Arc<Self>` 而不是 `&self`：要把发送任务扔进自己的运行时，
     /// 需要 `'static` 的所有权。失败通过 `events` 推 [`ImEvent::Status`]
     /// 报出来 —— 只在日志里记一笔的话，用户看到的就是"机器人不吭声"。
     ///
     /// 太长时由实现自己切段（按 [`Capabilities::max_text`]）——
     /// 上层不该关心某个平台单条能发多少字。
-    fn send_text(self: Arc<Self>, chat_id: String, text: String);
+    fn send_text(self: Arc<Self>, target: String, text: String);
 }
 
 /// 渠道配置。每个平台一个变体。
