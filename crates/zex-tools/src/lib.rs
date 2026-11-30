@@ -11,6 +11,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 #![warn(missing_docs)]
 
+pub mod browser;
 pub mod clipboard;
 pub mod fs;
 pub mod grep;
@@ -42,6 +43,9 @@ pub fn default_tools() -> Vec<Arc<dyn ErasedTool>> {
         // 本地图直接读，远程图由界面去下载。
         Arc::new(image::ShowImage),
     ];
+    // 浏览器：操作的是用户自己的 Chrome（登录态、插件都在），
+    // 走 CDP。懒连接 —— 第一次用浏览器时才去起进程。
+    tools.extend(browser::browser_tools());
     // 联网搜索要 DeepSeek 的密钥（搜索在服务端跑，客户端只发一个查询）。
     // 没配就不注册：一个"点了才知道用不了"的工具，比没有更糟 ——
     // 模型会反复去试，用户看到的是一次次失败。

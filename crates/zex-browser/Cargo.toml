@@ -11,4 +11,11 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-
+zex-core.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+reqwest.workspace = true

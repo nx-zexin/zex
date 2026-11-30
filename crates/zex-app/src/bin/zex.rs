@@ -18,6 +18,8 @@
 //     tail -f ~/.zex/logs/zex.log        # Linux / macOS
 //     Get-Content $HOME\.zex\logs\zex.log -Wait -Tail 50   # PowerShell
 #![cfg_attr(windows, windows_subsystem = "windows")]
+// 测试代码允许 unwrap/expect：断言失败就该 panic，生产代码里才禁止。
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::collections::VecDeque;
 use std::sync::Arc;

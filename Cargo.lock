@@ -10826,6 +10826,16 @@ dependencies = [
 [[package]]
 name = "zex-browser"
 version = "0.1.2"
+dependencies = [
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "zex-core",
+]
 
 [[package]]
 name = "zex-core"
@@ -10953,6 +10963,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "zex-browser",
  "zex-core",
 ]
 
