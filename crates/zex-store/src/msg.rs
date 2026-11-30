@@ -173,6 +173,26 @@ mod tests {
     }
 
     #[test]
+    fn keeps_tool_artifacts() {
+        // 截图路径存在 meta 里，跟着 payload 一起落库 ——
+        // 这是"重开会话还能看到图"的存储侧保证
+        let (s, sid) = setup();
+        let m = Message::Tool {
+            call_id: ToolCallId::new("c1"),
+            name: Some("browser_screenshot".into()),
+            content: "截图已保存".into(),
+            is_error: false,
+            meta: Some(serde_json::json!({
+                "kind": "image",
+                "source": "/home/u/.zex/shots/shot-7.png"
+            })),
+        };
+        s.append_message(&sid, &m, 10).unwrap();
+        let back = &s.load_messages(&sid).unwrap()[0].message;
+        assert_eq!(back.image_source(), Some("/home/u/.zex/shots/shot-7.png"));
+    }
+
+    #[test]
     fn order_is_insertion_order() {
         let (s, sid) = setup();
         for i in 0..5 {

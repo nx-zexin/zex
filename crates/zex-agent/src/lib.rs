@@ -837,16 +837,20 @@ impl Agent {
 
                 let ctx = AgentCtx::new(self.cfg.cwd.clone(), self.session.clone())
                     .with_cancel(self.cancelled.clone());
-                let (content, is_error, image) =
-                    self.dispatch_gated(&ctx, call, risk, &turn, events).await;
+                let out = self.dispatch_gated(&ctx, call, risk, &turn, events).await;
+                let image = out
+                    .meta
+                    .as_ref()
+                    .and_then(zex_core::tool::image_source_of)
+                    .map(str::to_string);
 
                 self.emit(
                     CoreEvent::ToolCallEnd {
                         session: self.session.clone(),
                         turn: turn.clone(),
                         call_id: call.id.clone(),
-                        ok: !is_error,
-                        brief: brief(&content),
+                        ok: !out.is_error,
+                        brief: brief(&out.content),
                         image,
                     },
                     events,
@@ -855,8 +859,9 @@ impl Agent {
                 let tool_msg = Message::Tool {
                     call_id: call.id.clone(),
                     name: Some(call.name.clone()),
-                    content,
-                    is_error,
+                    content: out.content,
+                    is_error: out.is_error,
+                    meta: out.meta,
                 };
                 self.record(&tool_msg)?;
                 self.history.push(tool_msg);
@@ -876,6 +881,7 @@ impl Agent {
                             call.name
                         ),
                         is_error: true,
+                        meta: None,
                     };
                     self.record(&msg)?;
                     self.history.push(msg);
@@ -1186,13 +1192,12 @@ impl Agent {
         risk: Risk,
         turn: &TurnId,
         events: Option<&mpsc::Sender<CoreEvent>>,
-    ) -> (String, bool, Option<String>) {
+    ) -> Dispatched {
         let Some(tool) = self.tools.iter().find(|t| t.spec().name == call.name) else {
-            return (
-                format!("没有名为 `{}` 的工具，请从可用工具中选择。", call.name),
-                true,
-                None,
-            );
+            return Dispatched::err(format!(
+                "没有名为 `{}` 的工具，请从可用工具中选择。",
+                call.name
+            ));
         };
         // spec 里的 risk 是静态默认值。shell 这类工具的风险取决于具体命令，
         // 所以用判定过的等级覆盖它再交给策略层 —— 否则 `ls` 也会被要求审批。
@@ -1226,7 +1231,7 @@ impl Agent {
             match verdict {
                 Verdict::Deny { reason } => {
                     self.audit(risk, &call.name, &call.arguments, "denied", &reason);
-                    return (format!("操作被拒绝：{reason}"), true, None);
+                    return Dispatched::err(format!("操作被拒绝：{reason}"));
                 }
                 Verdict::Allow { by, snapshot } => {
                     if snapshot {
@@ -1268,7 +1273,7 @@ impl Agent {
                     match decision {
                         ApprovalDecision::Reject { reason: why } => {
                             self.audit(risk, &call.name, &call.arguments, "rejected", &why);
-                            return (format!("用户拒绝了该操作：{why}"), true, None);
+                            return Dispatched::err(format!("用户拒绝了该操作：{why}"));
                         }
                         ApprovalDecision::Approve { remember } => {
                             // 需要二次确认的高危操作，不接受"记住"
@@ -1294,28 +1299,20 @@ impl Agent {
         };
 
         // 执行
-        let (content, is_error, image) = match tool.call_json(ctx, call.arguments.clone()).await {
-            Ok(out) => {
-                // 工具可以在 meta 里说"把这张图给用户看"。
-                // 提取放在这一层而不是各工具自己发事件：
-                // 工具发不了 UI 事件，它们只返回数据。
-                let image = out.meta.as_ref().and_then(image_from_meta);
-                (out.content, out.is_error, image)
-            }
-            Err(Error::BadArgs { tool, message }) => (
-                format!("调用 `{tool}` 的参数不合法：{message}。请检查参数后重试。"),
-                true,
-                None,
-            ),
-            Err(e) => (format!("工具 `{}` 执行失败：{e}", call.name), true, None),
+        let mut out = match tool.call_json(ctx, call.arguments.clone()).await {
+            Ok(out) => Dispatched::from(out),
+            Err(Error::BadArgs { tool, message }) => Dispatched::err(format!(
+                "调用 `{tool}` 的参数不合法：{message}。请检查参数后重试。"
+            )),
+            Err(e) => Dispatched::err(format!("工具 `{}` 执行失败：{e}", call.name)),
         };
 
         // 凭据脱敏放在最外一层：不管密钥是从 env、文件还是网络响应里来的，
         // 只要形态可疑就不进上下文。路径黑名单挡得住 `cat .env`，
         // 挡不住 `env | grep KEY` 或 `curl` 回来的配置。
-        let content = zex_policy::secret::redact(&content);
+        out.content = zex_policy::secret::redact(&out.content);
 
-        let result_brief = if is_error { "失败" } else { "成功" };
+        let result_brief = if out.is_error { "失败" } else { "成功" };
         self.audit(
             risk,
             &call.name,
@@ -1323,7 +1320,7 @@ impl Agent {
             &approved_by.as_audit_str(),
             result_brief,
         );
-        (content, is_error, image)
+        out
     }
 
     /// 把"记住这个授权"落库。
@@ -1420,16 +1417,54 @@ fn clean_title(raw: &str) -> String {
 /// 约定：`{"kind": "image", "source": "/abs/path.png"}`。
 /// `show_image` 和 `browser_screenshot` 都用这个形状 ——
 /// 界面那边只认这一种，多一种写法就要多一条分支。
-fn image_from_meta(meta: &serde_json::Value) -> Option<String> {
-    if meta.get("kind").and_then(serde_json::Value::as_str) != Some("image") {
-        return None;
-    }
-    meta.get("source")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+/// 一次工具调用的执行结果。
+///
+/// 比裸三元组多带一份 `meta`：工具产出的东西（截图路径、图表数据）
+/// 要原样落进 `Message::Tool`，否则重开会话就只剩一句"已保存到某处"。
+struct Dispatched {
+    /// 回给模型的文本。
+    content: String,
+    /// 是否失败。
+    is_error: bool,
+    /// 工具的附加信息，原样存库。不发给模型。
+    meta: Option<serde_json::Value>,
 }
+
+impl Dispatched {
+    /// 出错的结果（没有 meta）。
+    fn err(content: impl Into<String>) -> Self {
+        Dispatched {
+            content: content.into(),
+            is_error: true,
+            meta: None,
+        }
+    }
+}
+
+impl From<zex_core::tool::ToolOutput> for Dispatched {
+    fn from(out: zex_core::tool::ToolOutput) -> Self {
+        // meta 会跟着每条消息落库，给它一道体积闸：
+        // 哪个工具往里面塞了 base64，整个会话库都会被撑大
+        let oversized = out.meta.as_ref().is_some_and(|m| {
+            serde_json::to_string(m).map(|s| s.len()).unwrap_or(0) > MAX_META_BYTES
+        });
+        if oversized {
+            tracing::warn!("工具 meta 超过 {MAX_META_BYTES} 字节，已丢弃不入库");
+        }
+        let meta = if oversized { None } else { out.meta };
+        Dispatched {
+            content: out.content,
+            is_error: out.is_error,
+            meta,
+        }
+    }
+}
+
+/// 单条工具 `meta` 落库的体积上限。
+///
+/// 现在的 meta 都是几十字节（一个图片路径）。这道闸是防将来的：
+/// 谁要是往里塞张 base64 的图，整个会话库都会跟着膨胀。
+const MAX_META_BYTES: usize = 64 * 1024;
 
 fn brief(content: &str) -> String {
     let first = content.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
@@ -1455,6 +1490,32 @@ pub fn ensure_call_id(id: &ToolCallId, index: usize) -> ToolCallId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_meta_is_dropped() {
+        // meta 跟着每条消息落库，谁往里塞 base64 都会把会话库撑爆
+        let big = "x".repeat(crate::MAX_META_BYTES + 100);
+        let out = zex_core::tool::ToolOutput::ok("done").with_meta(serde_json::json!({
+            "kind": "image",
+            "source": big,
+        }));
+        let d = Dispatched::from(out);
+        assert!(d.meta.is_none(), "超限的 meta 要丢掉");
+        assert_eq!(d.content, "done", "正文不受影响");
+    }
+
+    #[test]
+    fn normal_meta_is_kept() {
+        let out = zex_core::tool::ToolOutput::ok("done").with_meta(serde_json::json!({
+            "kind": "image",
+            "source": "/tmp/a.png",
+        }));
+        let d = Dispatched::from(out);
+        assert_eq!(
+            d.meta.as_ref().and_then(zex_core::tool::image_source_of),
+            Some("/tmp/a.png")
+        );
+    }
 
     #[test]
     fn clean_title_strips_quotes_and_punctuation() {

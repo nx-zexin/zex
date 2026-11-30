@@ -51,6 +51,23 @@ pub struct ToolOutput {
     pub meta: Option<serde_json::Value>,
 }
 
+/// 从 `meta` 里取"要给界面看的图片"。
+///
+/// 约定：`{"kind": "image", "source": "<本地路径或 URL>"}`。
+///
+/// 放在 core 而不是各调用方：**写的一方（agent 落库）和读的一方
+/// （实时事件、历史回放）必须用同一套判断**。各写一份的话，
+/// 等哪天改了键名，总有一边悄悄认不出来，而且不会报错。
+pub fn image_source_of(meta: &serde_json::Value) -> Option<&str> {
+    if meta.get("kind").and_then(serde_json::Value::as_str) != Some("image") {
+        return None;
+    }
+    meta.get("source")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 impl ToolOutput {
     /// 成功结果。
     pub fn ok(content: impl Into<String>) -> Self {

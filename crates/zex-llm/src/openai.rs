@@ -421,6 +421,7 @@ mod tests {
             name: Some("fs_read".into()),
             content: "data".into(),
             is_error: false,
+            meta: None,
         };
         let wire = message_to_wire(&msg);
         assert_eq!(wire["role"], "tool");

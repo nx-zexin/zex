@@ -12401,9 +12401,13 @@ fn history_to_items(msgs: &[zex_core::Message]) -> Vec<MsgItem> {
                 // 结果的归属靠"前面那条还没配对的调用"，不靠工具名 ——
                 // 同一轮里连着调两个 shell 时名字是重复的
                 //
-                // 图是运行时才产生的，历史里只留了文本；路径从输出
-                // 第一行按约定捞回来，否则重开会话截图就变成一句话
-                let image = image_src_from_tool_result(name.as_deref(), content);
+                // 图优先取 `meta`（新数据，工具执行时就写进去了）。
+                // 老数据没有 meta，退回去解析输出第一行 —— 那段文案
+                // 约定是过渡期的桥，等旧会话都翻篇了可以删掉。
+                let image = m
+                    .image_source()
+                    .map(str::to_string)
+                    .or_else(|| image_src_from_tool_result(name.as_deref(), content));
                 if !merge_tool_result(&mut out, !*is_error, content.clone(), image.clone()) {
                     push_tool_step(
                         &mut out,
@@ -13251,6 +13255,7 @@ mod image_display {
                     zex_tools::browser::SHOT_SAVED_PREFIX
                 ),
                 is_error: false,
+                meta: None,
             },
         ];
         let items = history_to_items(&msgs);
@@ -13265,6 +13270,44 @@ mod image_display {
             })
             .collect();
         assert_eq!(src, vec!["~/.zex/shots/shot-9.png".to_string()]);
+    }
+
+    #[test]
+    fn replay_prefers_meta_over_the_old_text_bridge() {
+        use super::history_to_items;
+        // 新数据：meta 里带路径，正文里那句提示已经在文案上动了手脚 ——
+        // 只要 meta 在，就按 meta 来
+        let msgs = vec![
+            zex_core::Message::Assistant {
+                content: vec![zex_core::Part::Text { text: "好".into() }],
+                tool_calls: vec![zex_core::ToolCall {
+                    id: zex_core::ToolCallId::new("c1"),
+                    name: "browser_screenshot".into(),
+                    arguments: serde_json::json!({"full_page": true}),
+                }],
+            },
+            zex_core::Message::Tool {
+                call_id: zex_core::ToolCallId::new("c1"),
+                name: Some("browser_screenshot".into()),
+                content: "截图已保存".into(),
+                is_error: false,
+                meta: Some(serde_json::json!({
+                    "kind": "image",
+                    "source": "/home/u/.zex/shots/shot-3.png"
+                })),
+            },
+        ];
+        let items = history_to_items(&msgs);
+        let src: Vec<String> = items
+            .iter()
+            .flat_map(|m| match &m.kind {
+                super::MsgKind::ToolGroup { steps } => {
+                    steps.iter().filter_map(|s| s.image_src.clone()).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(src, vec!["/home/u/.zex/shots/shot-3.png".to_string()]);
     }
 
     #[test]

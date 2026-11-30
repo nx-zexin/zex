@@ -277,6 +277,7 @@ mod tests {
             name: None,
             content: "x".repeat(400),
             is_error: false,
+            meta: None,
         };
         let t = estimate_message_tokens(&msg);
         assert!(t > 100, "得到 {t}");

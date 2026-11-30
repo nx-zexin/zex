@@ -112,10 +112,51 @@ pub enum Message {
         /// 是否执行失败。模型可据此决定是否换方法。
         #[serde(default)]
         is_error: bool,
+        /// 工具产出的结构化附加信息（不发给模型）。
+        ///
+        /// 和 [`ToolOutput::meta`](crate::tool::ToolOutput) 是同一份东西，
+        /// 只是这里要落库：截图、图表这类产物是运行时才生成的，路径
+        /// 只存在于这条消息里。不存的话，重开会话就只剩一句
+        /// "已保存到某处"，图再也找不回来了。
+        ///
+        /// 旧数据没有这个字段，`default` 让它读出来是 `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Value>,
     },
 }
 
 impl Message {
+    /// 便捷构造工具结果消息（不带附加信息）。
+    pub fn tool(
+        call_id: ToolCallId,
+        name: Option<String>,
+        content: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
+        Message::Tool {
+            call_id,
+            name,
+            content: content.into(),
+            is_error,
+            meta: None,
+        }
+    }
+
+    /// 这条工具结果想给界面看的图片（本地绝对路径或 URL）。
+    ///
+    /// 约定：`meta` 里 `{"kind": "image", "source": "<路径>"}`。
+    /// 放在 core 是因为**写的一方（agent）和读的一方（界面、历史回放）
+    /// 必须用同一套判断** —— 两边各写一份，迟早有一边悄悄认不出来。
+    pub fn image_source(&self) -> Option<&str> {
+        let Message::Tool {
+            meta: Some(meta), ..
+        } = self
+        else {
+            return None;
+        };
+        crate::tool::image_source_of(meta)
+    }
+
     /// 便捷构造用户文本消息。
     pub fn user(text: impl Into<String>) -> Self {
         Message::User {
@@ -214,10 +255,65 @@ mod tests {
             name: Some("fs_read".into()),
             content: "file body".into(),
             is_error: false,
+            meta: None,
         };
         let json = serde_json::to_string(&m).unwrap();
         let back: Message = serde_json::from_str(&json).unwrap();
         assert_eq!(m, back);
+    }
+
+    #[test]
+    fn tool_meta_survives_roundtrip() {
+        // 产物路径跟着消息一起存 —— 这是重开会话还能看到图的全部依据
+        let m = Message::Tool {
+            call_id: ToolCallId::new("call_1"),
+            name: Some("browser_screenshot".into()),
+            content: "截图已保存".into(),
+            is_error: false,
+            meta: Some(serde_json::json!({
+                "kind": "image",
+                "source": "/home/u/.zex/shots/shot-1.png"
+            })),
+        };
+        let back: Message = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back.image_source(), Some("/home/u/.zex/shots/shot-1.png"));
+    }
+
+    #[test]
+    fn old_messages_without_meta_still_load() {
+        // 加字段之前存下的行没有 meta 键，读的时候不能报错
+        let json = r#"{"role":"tool","call_id":"c1","content":"ok","is_error":false}"#;
+        let m: Message = serde_json::from_str(json).unwrap();
+        assert_eq!(m.image_source(), None);
+        assert_eq!(m.text(), "ok");
+    }
+
+    #[test]
+    fn image_source_ignores_other_kinds() {
+        let with = |meta: serde_json::Value| Message::Tool {
+            call_id: ToolCallId::new("c"),
+            name: None,
+            content: String::new(),
+            is_error: false,
+            meta: Some(meta),
+        };
+        // kind 不是 image
+        assert_eq!(
+            with(serde_json::json!({"kind": "chart", "source": "/a.png"})).image_source(),
+            None
+        );
+        // 没有 source
+        assert_eq!(
+            with(serde_json::json!({"kind": "image"})).image_source(),
+            None
+        );
+        // source 是空白
+        assert_eq!(
+            with(serde_json::json!({"kind": "image", "source": "   "})).image_source(),
+            None
+        );
+        // 压根不是 Tool 消息
+        assert_eq!(Message::user("hi").image_source(), None);
     }
 
     #[test]

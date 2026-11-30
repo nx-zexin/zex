@@ -346,6 +346,7 @@ mod tests {
             name: Some("shell".into()),
             content: "ZEX_TEST_SECRET=sk-fake1234567890abcdefghijklmn".into(),
             is_error: false,
+            meta: None,
         };
         redact_message(&mut m);
         let text = m.text();

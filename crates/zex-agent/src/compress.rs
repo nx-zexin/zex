@@ -197,6 +197,7 @@ impl Compressor {
                 name,
                 content,
                 is_error,
+                meta,
             } = &out[i]
             {
                 out[i] = Message::Tool {
@@ -204,6 +205,9 @@ impl Compressor {
                     name: name.clone(),
                     content: truncate_middle(content, budget),
                     is_error: *is_error,
+                    // 只压缩正文，产物原样带过去：截断的是文字，
+                    // 不是那张截图。丢了它等于压缩一次就再也看不到图
+                    meta: meta.clone(),
                 };
             }
         }
@@ -394,6 +398,7 @@ pub fn heal_tool_pairs(messages: &mut Vec<Message>) -> usize {
                                     call.name
                                 ),
                                 is_error: true,
+                                meta: None,
                             });
                             healed += 1;
                         }
@@ -547,6 +552,7 @@ mod tests {
                 name: Some("shell".into()),
                 content: big,
                 is_error: false,
+                meta: None,
             },
         ];
         match c.plan(&msgs, None) {
@@ -572,6 +578,7 @@ mod tests {
                 name: Some("shell".into()),
                 content: big,
                 is_error: false,
+                meta: None,
             },
         ];
         assert_eq!(c.plan(&msgs, None), CompressionPlan::None);
@@ -587,12 +594,33 @@ mod tests {
             name: None,
             content: big.clone(),
             is_error: false,
+            meta: None,
         }];
         let out = Compressor::apply_shrink(&msgs, &[0], 1000);
         let text = out[0].text();
         assert!(text.len() < big.len());
         assert!(text.contains("中间省略"));
         assert!(text.starts_with('a'));
+    }
+
+    #[test]
+    fn shrinking_keeps_the_artifact() {
+        // 压缩截的是正文，不是产物。把 meta 丢掉的话，
+        // 一次上下文压缩就能让会话里所有截图永久变成一句话
+        let msgs = vec![Message::Tool {
+            call_id: ToolCallId::new("c"),
+            name: Some("browser_screenshot".into()),
+            content: "x".repeat(50_000),
+            is_error: false,
+            meta: Some(serde_json::json!({"kind": "image", "source": "/tmp/a.png"})),
+        }];
+        let out = Compressor::apply_shrink(&msgs, &[0], 1000);
+        assert!(out[0].text().len() < 50_000, "正文该被截短");
+        assert_eq!(
+            out[0].image_source(),
+            Some("/tmp/a.png"),
+            "产物要原样带过去"
+        );
     }
 
     #[test]
@@ -606,6 +634,7 @@ mod tests {
             name: None,
             content: big.clone(),
             is_error: false,
+            meta: None,
         }];
         let max = ContextBudget::default().tool_result_max_tokens;
         let out = Compressor::apply_shrink(&msgs, &[0], max);
@@ -640,6 +669,7 @@ mod tests {
             name: None,
             content: big,
             is_error: false,
+            meta: None,
         });
 
         // 第一次：应当要求截断
@@ -671,6 +701,7 @@ mod tests {
                 name: Some("fs_read".into()),
                 content: "文件 A".into(),
                 is_error: false,
+                meta: None,
             },
         ];
         let healed = heal_tool_pairs(&mut msgs);
@@ -705,12 +736,14 @@ mod tests {
                 name: Some("x".into()),
                 content: "B".into(),
                 is_error: false,
+                meta: None,
             },
             Message::Tool {
                 call_id: ToolCallId::new("a"),
                 name: Some("x".into()),
                 content: "A".into(),
                 is_error: false,
+                meta: None,
             },
         ];
         assert_eq!(heal_tool_pairs(&mut msgs), 0, "条数没变，不算修补");
@@ -733,6 +766,7 @@ mod tests {
                 name: None,
                 content: "孤立的".into(),
                 is_error: false,
+                meta: None,
             },
             Message::Assistant {
                 content: vec![Part::text("ok")],
@@ -743,12 +777,14 @@ mod tests {
                 name: None,
                 content: "第一次".into(),
                 is_error: false,
+                meta: None,
             },
             Message::Tool {
                 call_id: ToolCallId::new("a"),
                 name: None,
                 content: "重复的".into(),
                 is_error: false,
+                meta: None,
             },
         ];
         let healed = heal_tool_pairs(&mut msgs);
@@ -774,6 +810,7 @@ mod tests {
                 name: None,
                 content: "结果".into(),
                 is_error: false,
+                meta: None,
             },
             Message::Assistant {
                 content: vec![Part::text("好了")],
@@ -905,6 +942,7 @@ mod tests {
                 name: None,
                 content: "x".into(),
                 is_error: false,
+                meta: None,
             },
             Message::user("hi"),
         ];
@@ -939,6 +977,7 @@ mod tests {
                 name: Some("t".into()),
                 content: "ok".into(),
                 is_error: false,
+                meta: None,
             },
         ];
         repair_tool_pairs(&mut msgs);
@@ -974,6 +1013,7 @@ mod tests {
                 name: None,
                 content: "r1".into(),
                 is_error: false,
+                meta: None,
             },
             asst("last"),
         ];

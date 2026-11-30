@@ -430,12 +430,14 @@ mod tests {
                 name: None,
                 content: "r1".into(),
                 is_error: false,
+                meta: None,
             },
             Message::Tool {
                 call_id: ToolCallId::new("b"),
                 name: None,
                 content: "r2".into(),
                 is_error: false,
+                meta: None,
             },
         ]);
         let body = build_body("m", &req);
@@ -460,6 +462,7 @@ mod tests {
             name: None,
             content: "boom".into(),
             is_error: true,
+            meta: None,
         }]);
         let body = build_body("m", &req);
         assert_eq!(body["messages"][0]["content"][0]["is_error"], true);
