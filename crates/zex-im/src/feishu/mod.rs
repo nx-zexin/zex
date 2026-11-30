@@ -120,6 +120,30 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// 装一次进程级 crypto provider。
+///
+/// rustls 0.23 不再自己挑后端，第一次 TLS 握手时找不到就 panic：
+///
+/// ```text
+/// Could not automatically determine the process-level CryptoProvider
+/// ```
+///
+/// 正常情况它会从 cargo feature 自动推断，但**只走 tungstenite 这条路径时
+/// 推断不出来** —— reqwest 自己显式传了 provider，所以以前从没暴露过。
+/// 长连接是纯 WebSocket，正好踩上。
+fn ensure_crypto() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // 已经装过就返回 Err，不是错误；两个后端都被启用时也靠这里定死一个
+        if rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .is_err()
+        {
+            tracing::debug!("crypto provider 已安装，跳过");
+        }
+    });
+}
+
 /// 建 HTTP 客户端。
 ///
 /// `reqwest::Client` 必须在 tokio 上下文里初始化 —— 这是那个崩溃的根源。
@@ -178,6 +202,8 @@ impl FeishuChannel {
     /// 新建。配置不完整会直接报错，而不是等到连的时候才发现。
     pub fn new(cfg: FeishuConfig) -> Result<Self> {
         cfg.validate()?;
+        // 必须在任何 TLS 之前
+        ensure_crypto();
         let http = build_http()?;
         Ok(FeishuChannel {
             cfg,
@@ -717,6 +743,17 @@ mod tests {
         assert!(!c.already_seen("ev_1"), "第一次见");
         assert!(c.already_seen("ev_1"), "第二次要挡住");
         assert!(!c.already_seen("ev_2"));
+    }
+
+    #[test]
+    fn tls_provider_is_available() {
+        // 回归：长连接第一次握手时 rustls 找不到 crypto provider 会直接 panic
+        // （"Could not automatically determine the process-level CryptoProvider"）。
+        // 这里不联网，只要求能建出一个 ClientConfig —— 没有 provider 就 panic
+        ensure_crypto();
+        let _ = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
     }
 
     #[test]

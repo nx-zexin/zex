@@ -10903,6 +10903,7 @@ dependencies = [
  "futures",
  "prost",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
