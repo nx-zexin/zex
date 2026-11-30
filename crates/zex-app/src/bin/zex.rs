@@ -2751,6 +2751,7 @@ impl ChatView {
         } else {
             "已拒绝".into()
         };
+        self.notify_im_approval_result(&req.tool, approve, &self.active_session);
         // 处理完一个就摆出下一个，别让排队的一直等着
         self.show_next_approval(cx);
 
@@ -3196,6 +3197,8 @@ impl ChatView {
                 self.sync_scroller(cx);
             }
             CoreEvent::ApprovalRequired { session, req } => {
+                // 先通知手机：电脑前的人可能不在，而这是唯一的出口
+                self.notify_im_approval(&session, &req);
                 let key = session.to_string();
                 // 同一时刻只摆一个授权给用户看，其余排队。
                 // 之前是直接覆盖：三个子智能体同时要授权时，前面两个
@@ -9802,6 +9805,41 @@ impl ChatView {
         cx.notify();
     }
 
+    /// 审批请求来了，往绑定的聊天窗口报一声。
+    ///
+    /// **只通知，不给按钮。** 手机可能丢、可能被旁人看见、锁屏通知还会
+    /// 把命令内容显示在屏幕上 —— 审批的信任模型是"坐在电脑前的这个人"，
+    /// 手机上点一下不等价。这条在 ADR-011 里定死了。
+    ///
+    /// 不加这条通知的话，现象是：手机上发了指令，然后什么也不回。
+    /// 300 秒后收到一句"被拒绝" —— 而用户从头到尾不知道它在等什么。
+    fn notify_im_approval(&self, session: &zex_core::SessionId, req: &ApprovalRequest) {
+        let Some(chat_id) = self.chat_for_session(session) else {
+            return;
+        };
+        let Some(channel) = self.im_channels.first().cloned() else {
+            return;
+        };
+        channel.send_text(chat_id, approval_notice(req));
+    }
+
+    /// 审批有结果了，也报一声。否则群里只看到"需要确认"，
+    /// 永远不知道后来怎么样了。
+    fn notify_im_approval_result(&self, tool: &str, approved: bool, session: &str) {
+        let Some(chat_id) = self.chat_for_session(&zex_core::SessionId::from(session)) else {
+            return;
+        };
+        let Some(channel) = self.im_channels.first().cloned() else {
+            return;
+        };
+        let text = if approved {
+            format!("✅ 已在电脑上批准：{tool}")
+        } else {
+            format!("❌ 已在电脑上拒绝：{tool}")
+        };
+        channel.send_text(chat_id, text);
+    }
+
     /// 把 PC 上说的话同步到绑定的聊天窗口。
     ///
     /// 不加这一步，手机上只看到模型的回答，看不出在回答什么 ——
@@ -13057,6 +13095,21 @@ fn apply_platform_font(cx: &mut App) {
 ///
 /// 一轮里可能有好几条 assistant（中间夹着工具调用），
 /// 只有最后那条带文字的是"给用户看的答案"。
+/// 审批通知的正文。
+///
+/// 抽成纯函数是为了能测：这段话里必须同时有"要干什么"和"去哪批"，
+/// 少一样用户就只能在群里干等。
+fn approval_notice(req: &ApprovalRequest) -> String {
+    format!(
+        "⏸ 需要确认\n\n工具：{}\n风险：{}\n原因：{}\n参数：{}\n\n\
+         请在电脑上批准。手机上不提供批准确认 —— 这类操作只能在机器前面确认。",
+        req.tool,
+        req.risk.label(),
+        req.summary,
+        compact_args(&req.arguments),
+    )
+}
+
 /// 聊天窗口 → 会话。
 ///
 /// 有绑定用绑定，没有就派生 `im-<chat_id>`。
@@ -14139,6 +14192,28 @@ mod image_display {
                 "{chat} 经 {sid} 反查应该回到自己"
             );
         }
+    }
+
+    #[test]
+    fn approval_notice_says_what_and_where() {
+        use super::approval_notice;
+        let req = zex_core::event::ApprovalRequest {
+            id: zex_core::ApprovalId::generate(),
+            turn: zex_core::TurnId::generate(),
+            tool: "shell".into(),
+            risk: zex_core::Risk::Destructive,
+            arguments: serde_json::json!({"command": "rm -rf /tmp/build"}),
+            summary: "会删除目录".into(),
+            grantable: false,
+            tainted: false,
+        };
+        let text = approval_notice(&req);
+        // 四件事缺一不可：哪个工具、多危险、为什么、要干嘛
+        assert!(text.contains("shell"), "要写清工具：{text}");
+        assert!(text.contains("会删除目录"), "要写清原因：{text}");
+        assert!(text.contains("rm -rf"), "要把命令本身露出来：{text}");
+        assert!(text.contains("电脑上"), "要指明去哪批：{text}");
+        assert!(!text.contains("批准</"), "这版不该有按钮占位");
     }
 
     #[test]
