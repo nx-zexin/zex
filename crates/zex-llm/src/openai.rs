@@ -77,11 +77,18 @@ fn message_to_wire(m: &Message) -> Value {
     match m {
         Message::System { content } => json!({"role": "system", "content": content}),
         Message::User { content } => {
+            // 先滤掉发不出去的片段（空图片等坏数据），否则整条请求 400
+            let live: Vec<&Part> = content.iter().filter(|p| sendable(p)).collect();
+            // 全被滤空时先兜住：空集合的 `all()` 恒真，不先判就会走进
+            // 下面的文本分支发出 content:""，provider 一样拒
+            if live.is_empty() {
+                return json!({"role": "user", "content": EMPTY_CONTENT_NOTE});
+            }
             // 纯文本走字符串形式（兼容性最好），含图片才用数组形式
-            if content.iter().all(|p| matches!(p, Part::Text { .. })) {
-                json!({"role": "user", "content": join_text(content)})
+            if live.iter().all(|p| matches!(p, Part::Text { .. })) {
+                json!({"role": "user", "content": join_text(live)})
             } else {
-                let parts: Vec<Value> = content.iter().map(part_to_wire).collect();
+                let parts: Vec<Value> = live.iter().map(|p| part_to_wire(p)).collect();
                 json!({"role": "user", "content": parts})
             }
         }
@@ -89,7 +96,7 @@ fn message_to_wire(m: &Message) -> Value {
             content,
             tool_calls,
         } => {
-            let text = join_text(content);
+            let text = join_text(content.iter());
             if tool_calls.is_empty() {
                 json!({"role": "assistant", "content": text})
             } else {
@@ -117,6 +124,24 @@ fn message_to_wire(m: &Message) -> Value {
     }
 }
 
+/// 内容全被滤空时的占位文本。
+///
+/// 不能发空数组：provider 会以「content 不能为空」拒掉整条请求。
+const EMPTY_CONTENT_NOTE: &str = "（这条消息里的图片没有保存成功，已跳过）";
+
+/// 该片段能否发给 provider。
+///
+/// 空 `blob_id` 的图片是坏数据（粘贴或存储失败留下的空壳）。发出去会拼成
+/// `data:image/png;base64,`，provider 直接 400；而历史消息每次都整段回传，
+/// 于是一张坏图能让整个会话**永久**打不开。所以在出口处挡掉，
+/// 而不是指望库里从来没有脏数据。
+fn sendable(p: &Part) -> bool {
+    match p {
+        Part::Image(img) => !img.blob_id.trim().is_empty(),
+        _ => true,
+    }
+}
+
 fn part_to_wire(p: &Part) -> Value {
     match p {
         Part::Text { text } => json!({"type": "text", "text": text}),
@@ -129,9 +154,9 @@ fn part_to_wire(p: &Part) -> Value {
     }
 }
 
-fn join_text(parts: &[Part]) -> String {
+fn join_text<'a>(parts: impl IntoIterator<Item = &'a Part>) -> String {
     parts
-        .iter()
+        .into_iter()
         .filter_map(Part::as_text)
         .collect::<Vec<_>>()
         .join("")
@@ -360,6 +385,69 @@ pub async fn stream_chat(
 mod tests {
     use super::*;
     use zex_core::{Risk, ToolCall, ToolCallId, ToolSpec};
+
+    /// 空 blob 的图片必须在出口被滤掉。
+    ///
+    /// 真实事故：粘贴截图时图片没存上，库里留下 `blob_id: ""`，
+    /// 拼出来是 `data:image/png;base64,`，DeepSeek 回 400
+    /// 「unsupported image」。历史消息整段回传，于是这个会话
+    /// 之后每次发消息都失败——一条脏数据废掉整个会话。
+    #[test]
+    fn empty_image_is_dropped() {
+        use zex_core::message::ImageRef;
+
+        let msg = Message::User {
+            content: vec![
+                Part::text("看图"),
+                Part::Image(ImageRef {
+                    media_type: "image/png".into(),
+                    blob_id: String::new(),
+                }),
+            ],
+        };
+        let wire = message_to_wire(&msg);
+        // 滤完只剩文本，于是退化成字符串形式
+        assert_eq!(wire["content"], json!("看图"));
+    }
+
+    /// 整条消息只有一张坏图时，不能发空 content（同样会被拒）。
+    #[test]
+    fn all_dropped_leaves_placeholder() {
+        use zex_core::message::ImageRef;
+
+        let msg = Message::User {
+            content: vec![Part::Image(ImageRef {
+                media_type: "image/png".into(),
+                blob_id: String::new(),
+            })],
+        };
+        let wire = message_to_wire(&msg);
+        assert_eq!(wire["content"], json!(EMPTY_CONTENT_NOTE));
+    }
+
+    /// 正常的图片照旧发出去，别被误伤。
+    #[test]
+    fn good_image_still_sent() {
+        use zex_core::message::ImageRef;
+
+        let msg = Message::User {
+            content: vec![
+                Part::text("看图"),
+                Part::Image(ImageRef {
+                    media_type: "image/png".into(),
+                    blob_id: "iVBORw0KGgo=".into(),
+                }),
+            ],
+        };
+        let wire = message_to_wire(&msg);
+        let parts = wire["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+    }
 
     fn tool() -> ToolSpec {
         ToolSpec {

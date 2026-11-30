@@ -2234,7 +2234,13 @@ impl ChatView {
                 None
             } else {
                 match std::fs::read(p) {
-                    Ok(bytes) => Some(base64_encode(&bytes)),
+                    // 空文件编出来是空串，当成图片发出去 provider 会 400，
+                    // 所以这里就退回"按文件处理"
+                    Ok(bytes) if !bytes.is_empty() => Some(base64_encode(&bytes)),
+                    Ok(_) => {
+                        tracing::warn!(path = %p.display(), "图片是空文件，改按附件处理");
+                        None
+                    }
                     Err(e) => {
                         tracing::warn!(path = %p.display(), error = %e, "读图片失败");
                         None
@@ -2304,6 +2310,13 @@ impl ChatView {
             // SVG 走不了多模态通道（模型看的是位图），明确跳过而不是塞进去
             _ => return false,
         };
+
+        // 剪贴板偶尔给空字节（图片读取失败但格式已识别）。
+        // 收进来会变成一张"空图片"，发出去就是 400
+        if bytes.is_empty() {
+            tracing::warn!("粘贴的图片内容为空，已忽略");
+            return false;
+        }
 
         let b64 = base64_encode(bytes);
         // 同一张图连点两次粘贴很常见，按内容去重
@@ -2439,10 +2452,14 @@ impl ChatView {
         let mut images = Vec::new();
         for a in &self.attachments {
             match &a.image_b64 {
-                Some(b64) => images.push(zex_core::message::ImageRef {
+                // 空 base64 不是能发的图片，静默跳过（历史数据里也可能有）
+                Some(b64) if !b64.trim().is_empty() => images.push(zex_core::message::ImageRef {
                     media_type: a.media_type.clone(),
                     blob_id: b64.clone(),
                 }),
+                Some(_) => {
+                    tracing::warn!(name = %a.name, "图片附件内容为空，不发给模型");
+                }
                 None => {
                     text.push_str(&format!("\n\n[附带文件] {}", a.path.display()));
                 }

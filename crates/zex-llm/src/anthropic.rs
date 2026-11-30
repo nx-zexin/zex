@@ -126,12 +126,15 @@ pub fn build_body(model: &str, req: &ChatRequest) -> Value {
 }
 
 /// 把内容片段转成 Anthropic 的 content block 数组。
+///
+/// 空 `blob_id` 的图片会被丢掉：它发出去是空 base64，接口直接 400，
+/// 而历史消息整段回传，一张坏图能让整个会话再也发不出去。
 fn blocks(parts: &[Part]) -> Vec<Value> {
-    parts
+    let out: Vec<Value> = parts
         .iter()
         .filter_map(|p| match p {
             Part::Text { text } => Some(json!({"type": "text", "text": text})),
-            Part::Image(img) => Some(json!({
+            Part::Image(img) if !img.blob_id.trim().is_empty() => Some(json!({
                 "type": "image",
                 "source": {
                     "type": "base64",
@@ -139,10 +142,16 @@ fn blocks(parts: &[Part]) -> Vec<Value> {
                     "data": img.blob_id,
                 }
             })),
+            Part::Image(_) => None,
             // 推理过程不回传
             Part::Thinking { .. } => None,
         })
-        .collect()
+        .collect();
+    if out.is_empty() {
+        // 空 content 数组一样会被拒绝
+        return vec![json!({"type": "text", "text": "（这条消息里的图片没有保存成功，已跳过）"})];
+    }
+    out
 }
 
 /// 解析一个 SSE 事件的数据负载。
