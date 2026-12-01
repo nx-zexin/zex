@@ -33,6 +33,12 @@ pub struct BackgroundSpec {
     pub fit: BgFit,
     /// 铺到哪些区域。
     pub scope: BgScope,
+    /// 高斯模糊半径（像素）。`0` = 不模糊。
+    ///
+    /// 只作用在**侧栏那一层**：主区域始终用清晰的图。GPUI 没有实时
+    /// backdrop blur，做不了真正的毛玻璃，所以侧栏的模糊版是加载时
+    /// 预先算好的另一张图。
+    pub blur: f32,
 }
 
 /// 背景图铺到哪些区域。
@@ -402,6 +408,8 @@ pub struct RawBackground {
     pub fit: Option<String>,
     /// `main` / `sidebar`：铺到哪些区域。
     pub scope: Option<String>,
+    /// 侧栏的模糊半径（像素），`0` 表示不模糊。
+    pub blur: Option<f32>,
 }
 
 /// 解析 `#rrggbb` / `#rgb` / `rrggbb`。带 alpha 的八位形式只取前六位。
@@ -600,11 +608,19 @@ fn resolve_background(
         },
     };
 
+    // 上限 64：再大就等于整块糊成一片色，没有意义，还会让预计算
+    // 明显变慢。负数和 NaN 一律当 0（不模糊）。
+    let blur = match raw.blur {
+        Some(v) if v.is_finite() && v > 0.0 => v.min(64.0),
+        _ => 0.0,
+    };
+
     Some(BackgroundSpec {
         image,
         opacity,
         fit,
         scope,
+        blur,
     })
 }
 
@@ -808,11 +824,12 @@ pub fn apply(system_dark: bool) -> Palette {
     // 没有任何提示。留一行日志，至少能查
     match &chosen.1 {
         Some(bg) => tracing::info!(
-            "背景图：{}（不透明度 {:.2}，{}，铺到 {}）",
+            "背景图：{}（不透明度 {:.2}，{}，铺到 {}，侧栏模糊 {:.0}px）",
             bg.image.display(),
             bg.opacity,
             bg.fit.as_str(),
-            bg.scope.as_str()
+            bg.scope.as_str(),
+            bg.blur
         ),
         None => tracing::debug!("当前主题没有背景图"),
     }

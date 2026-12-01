@@ -453,6 +453,42 @@ fn load_image_bytes(source: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// 把图片模糊成"毛玻璃"用的底图。
+///
+/// 先缩到一半再模糊：1920×1200 直接做大半径高斯要几百毫秒，缩一半后
+/// 快约四倍；显示时 GPUI 会再把小图放大，放大本身就是一层柔化。
+///
+/// 输出 PNG 而不是 JPEG：模糊后的图几乎没有高频细节，PNG 压缩率很高，
+/// 而且不会有 JPEG 的块状伪影 —— 那种伪影在模糊图上特别显眼。
+fn blur_image_bytes(bytes: &[u8], radius: f32) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("解码失败: {e}"))?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return Err("图片尺寸为 0".into());
+    }
+    // 缩一半：省掉四分之三的解码内存，大半径模糊也快得多。但本来就不大的
+    // 图缩完再放大回去会糊成色块，那就不缩。
+    //
+    // 用**短边**判断，宽高分别取 max 会让 200×120 变成 160×160 —— 画面被
+    // 拉伸变形，这个坑测试抓到过一次。
+    let (tw, th) = if w.min(h) >= 320 {
+        (w / 2, h / 2)
+    } else {
+        (w, h)
+    };
+    let small = img.resize_exact(tw, th, image::imageops::FilterType::Triangle);
+    // radius 是给原图定的，缩过一半就按一半算
+    let sigma = (radius / 2.0).max(0.1);
+    let blurred = image::imageops::blur(&small, sigma);
+
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut out);
+    blurred
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .map_err(|e| format!("编码失败: {e}"))?;
+    Ok(out)
+}
+
 /// 按文件头判断图片格式。
 ///
 /// 不看扩展名：`show_image` 收到的也可能是下载来的图片，
@@ -6065,23 +6101,43 @@ impl ChatView {
     /// 不是 tokio，在那儿 await reqwest 会 panic（连 reactor 都没有）。
     /// 读文件和下载都放进独立线程，结果用 oneshot 送回来。
     fn ensure_image(&mut self, source: &str, cx: &mut Context<Self>) {
-        if self.shown_images.contains_key(source) {
+        self.ensure_image_variant(source, source, 0.0, cx);
+    }
+
+    /// 加载一张图，可顺带做模糊。
+    ///
+    /// `key` 是缓存键，`source` 是真正要读的路径/URL —— 两者分开是为了让
+    /// 同一张原图能缓存两个版本（清晰版 key 就是路径，模糊版加 `#blur` 后缀）。
+    /// 混用一个键的话，先加载哪个就一直是哪个。
+    fn ensure_image_variant(&mut self, key: &str, source: &str, blur: f32, cx: &mut Context<Self>) {
+        if self.shown_images.contains_key(key) {
             return;
         }
         self.shown_images
-            .insert(source.to_string(), ShownImage::Loading);
+            .insert(key.to_string(), ShownImage::Loading);
 
-        let src = source.to_string();
-        let thread_src = src.clone();
+        let key_owned = key.to_string();
+        let thread_src = source.to_string();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let spawned = std::thread::Builder::new()
             .name("zex-image".into())
             .spawn(move || {
-                let _ = tx.send(load_image_bytes(&thread_src));
+                // 解出 (字节, 是否模糊过)：模糊过的必然是 PNG，
+                // 不能再按文件头去猜
+                let out = load_image_bytes(&thread_src).and_then(|bytes| {
+                    if blur > 0.0 {
+                        blur_image_bytes(&bytes, blur).map(|b| (b, true))
+                    } else {
+                        Ok((bytes, false))
+                    }
+                });
+                let _ = tx.send(out);
             });
         if let Err(e) = spawned {
-            self.shown_images
-                .insert(src, ShownImage::Failed(format!("无法启动加载线程: {e}")));
+            self.shown_images.insert(
+                key_owned,
+                ShownImage::Failed(format!("无法启动加载线程: {e}")),
+            );
             return;
         }
 
@@ -6089,8 +6145,12 @@ impl ChatView {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 let state = match res {
-                    Ok(Ok(bytes)) => {
-                        let format = sniff_image_format(&bytes);
+                    Ok(Ok((bytes, blurred))) => {
+                        let format = if blurred {
+                            gpui::ImageFormat::Png
+                        } else {
+                            sniff_image_format(&bytes)
+                        };
                         let id = image_id(&bytes);
                         // 提前算好 id：同一张图重复展示时 gpui 能复用纹理
                         ShownImage::Ready(std::sync::Arc::new(gpui::Image { id, format, bytes }))
@@ -6098,7 +6158,7 @@ impl ChatView {
                     Ok(Err(e)) => ShownImage::Failed(e),
                     Err(_) => ShownImage::Failed("加载线程异常退出".into()),
                 };
-                this.shown_images.insert(src.clone(), state);
+                this.shown_images.insert(key_owned.clone(), state);
                 cx.notify();
             });
         })
@@ -6144,6 +6204,12 @@ impl ChatView {
         };
         let key = spec.image.to_string_lossy().to_string();
         self.ensure_image(&key, cx);
+        // 毛玻璃底图：一次完整的 解码 → 缩放 → 模糊 → 编码，比读原图贵得多，
+        // 所以只在真要用（配了 blur 且模糊铺到侧栏）时才做
+        if spec.blur > 0.0 && spec.scope.covers_sidebar() {
+            let blur_key = format!("{key}#blur");
+            self.ensure_image_variant(&blur_key, &key, spec.blur, cx);
+        }
     }
 
     /// 主区域背景图那一层。没配、还没加载完、加载失败都返回 `None`，
@@ -12022,6 +12088,49 @@ impl ChatView {
         wrap.into_any_element()
     }
 
+    /// 侧栏的毛玻璃层：预先模糊的底图 + 一层雾面。
+    ///
+    /// GPUI 没有实时 backdrop blur（`blur_radius` 只用于 box-shadow），
+    /// 所以这里用的是加载时算好的另一张模糊图，只取铺在侧栏那一条。
+    ///
+    /// 雾面那层不是多余的：只有模糊图时看着像"一张没对上焦的照片"，
+    /// 压一层半透明的侧栏底色之后才像磨砂玻璃。它顺带压住了侧栏和主区域
+    /// 之间的色差 —— 两边是同一张图的两段，但缩放比例不同（侧栏 240px 宽
+    /// 对整窗），边界处本来会有明显跳变。
+    fn render_sidebar_glass(&self) -> Option<AnyElement> {
+        let spec = theme::background()?;
+        if spec.blur <= 0.0 || !spec.scope.covers_sidebar() {
+            return None;
+        }
+        let key = format!("{}#blur", spec.image.to_string_lossy());
+        let img = match self.shown_images.get(&key) {
+            Some(ShownImage::Ready(img)) => img.clone(),
+            // 还在算 / 算失败：退回半透明的普通侧栏，不阻塞渲染
+            _ => return None,
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .size_full()
+                .child(
+                    gpui::img(gpui::ImageSource::Image(img))
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Cover),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .bg(rgb(palette().bg_sidebar).alpha(GLASS_FOG)),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut list = div().flex().flex_col().gap_1().px_3();
 
@@ -12147,13 +12256,16 @@ impl ChatView {
         // 背景图铺到侧栏时，这里不能再有底色：不透明的一层会把图挡在外面。
         // 边界线保留 —— 侧栏和主区域之间还是需要一条分界，否则两块内容
         // 会糊成一片
-        let sidebar_transparent = theme::background().is_some_and(|b| b.scope.covers_sidebar());
+        let bg_spec = theme::background();
+        let sidebar_transparent = bg_spec.as_ref().is_some_and(|b| b.scope.covers_sidebar());
 
         div()
             .w(px(240.0))
             .h_full()
             .flex()
             .flex_col()
+            // 装了毛玻璃层时要用绝对定位，得有参照
+            .relative()
             .bg(if sidebar_transparent {
                 // 用一个透明色而不是 `transparent_black()`：后者是 `Hsla`，
                 // 和 `rgb()` 的 `Rgba` 拼不成同一个类型
@@ -12163,6 +12275,8 @@ impl ChatView {
             })
             .border_r_1()
             .border_color(rgb(palette().border))
+            // 毛玻璃层：绝对定位，不占布局，画在所有内容下面
+            .children(self.render_sidebar_glass())
             // 品牌挪到标题栏了，这里直接从"新建会话"开始
             .child(
                 div().px_3().pt_2().pb_3().child(
@@ -13731,6 +13845,12 @@ impl Render for ChatView {
         root
     }
 }
+
+/// 侧栏毛玻璃的雾面厚度。
+///
+/// 0.55 是"图还看得出是图、但已经明显磨砂"的位置：再低就只剩一张糊照片，
+/// 再高就和纯色侧栏没区别了。
+const GLASS_FOG: f32 = 0.55;
 
 /// 斜杠命令表。菜单渲染和键盘导航都用它。
 const SLASH_COMMANDS: &[(&str, &str)] = &[
@@ -15719,5 +15839,67 @@ mod panel_active {
     fn out_of_range_active_does_not_panic() {
         let tabs = vec![ext("a", Placement::Panel)];
         assert_eq!(resolve_active(&tabs, 9), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod glass {
+    // 精确导入：`super::*` 会让 `#[test]` 的宏展开递归爆栈
+    use super::blur_image_bytes;
+    use image::{ImageFormat, Rgba, RgbaImage};
+
+    fn png_of(w: u32, h: u32, px: impl Fn(u32, u32) -> Rgba<u8>) -> Vec<u8> {
+        let mut img = RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                img.put_pixel(x, y, px(x, y));
+            }
+        }
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)
+            .expect("编码测试图");
+        out
+    }
+
+    /// 模糊后：尺寸减半（少占内存、显示时放大又是一层柔化）、
+    /// 仍然是合法 PNG（不能交给 gpui 一个它认不出的格式）。
+    #[test]
+    fn blur_halves_size_and_stays_png() {
+        let src = png_of(800, 480, |_, _| Rgba([10, 20, 30, 255]));
+        let out = blur_image_bytes(&src, 12.0).expect("应该能模糊");
+
+        assert_eq!(&out[..4], &[0x89, b'P', b'N', b'G'], "输出必须是 PNG");
+        let back = image::load_from_memory(&out).expect("输出要能解回来");
+        assert_eq!((back.width(), back.height()), (400, 240));
+    }
+
+    /// 真正验一遍"糊了"：左黑右白的分界线在原图里是突变，
+    /// 模糊之后必须出现过渡像素。只验尺寸的话，一个没做任何处理的
+    /// 缩放也能通过，等于没测。
+    #[test]
+    fn blur_actually_smooths_an_edge() {
+        let src = png_of(800, 480, |x, _| {
+            if x < 400 {
+                Rgba([0, 0, 0, 255])
+            } else {
+                Rgba([255, 255, 255, 255])
+            }
+        });
+        let out = blur_image_bytes(&src, 16.0).expect("应该能模糊");
+        let back = image::load_from_memory(&out).expect("解回来").to_rgba8();
+
+        // 输出 400x240，分界线在 x≈200。取那一竖排，应该是过渡色
+        let mid = back.get_pixel(200, 120)[0];
+        assert!(mid > 5 && mid < 250, "分界线处应该是过渡色，实际 {mid}");
+        let left = back.get_pixel(8, 120)[0];
+        let right = back.get_pixel(392, 120)[0];
+        assert!(left < 60, "左半边应该还是暗的，实际 {left}");
+        assert!(right > 195, "右半边应该还是亮的，实际 {right}");
+    }
+
+    /// 坏数据要报错，不能 panic：用户把 .txt 改名成 .jpg 是常事。
+    #[test]
+    fn garbage_input_is_an_error_not_a_panic() {
+        assert!(blur_image_bytes(b"definitely not an image", 8.0).is_err());
     }
 }
