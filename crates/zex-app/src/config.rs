@@ -120,6 +120,16 @@ pub struct FileConfig {
     /// 用户备份 `config.json` 就该带走全部设置，漏一个文件会让人困惑。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub im_channels: BTreeMap<String, zex_im::ChannelConfig>,
+    /// 应用界面的位置偏好：应用 id → `panel` / `main`。
+    ///
+    /// 默认（不在表里）是右侧面板。位置是**每个应用**的属性：用户对计算器
+    /// 可能希望常驻侧栏，对数据看板可能希望占满主区域，不该全局一个开关。
+    ///
+    /// 存字符串而不是枚举：这份文件是给人手改的，写错一个词应该是
+    /// "忽略这一项、退回默认位置"，而不是整个配置解析失败。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ext_placements: BTreeMap<String, String>,
+
     /// 侧栏「应用」那一栏是否折叠。
     ///
     /// 存进配置而不是只记在内存里：用户收起来过一次，就是想让它一直收着，
@@ -1580,6 +1590,26 @@ mod tests {
                 p.name
             );
         }
+    }
+
+    #[test]
+    fn ext_placements_survive_round_trip() {
+        // 位置偏好是"记住用户的选择"，读写必须无损
+        let mut cfg = FileConfig::default();
+        cfg.ext_placements.insert("dashboard".into(), "main".into());
+        let text = serde_json::to_string(&cfg).unwrap();
+        let back: FileConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            back.ext_placements.get("dashboard").map(String::as_str),
+            Some("main")
+        );
+    }
+
+    #[test]
+    fn missing_ext_placements_is_fine() {
+        // 老配置里没有这个键：不能因此解析失败
+        let cfg: FileConfig = serde_json::from_str(r#"{"providers":{}}"#).unwrap();
+        assert!(cfg.ext_placements.is_empty());
     }
 
     #[test]

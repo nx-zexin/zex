@@ -557,6 +557,35 @@ enum PanelTab {
     Extension(ExtensionPanel),
 }
 
+/// 应用界面放在哪。
+///
+/// 只有两种，且是互斥的：同一个 `ScriptView` 只能在一个地方渲染，
+/// 同时挂两处会共享状态、各自布局，行为不可预期。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Placement {
+    /// 右侧面板（默认）：与应用并排，不打断对话。
+    Panel,
+    /// 主区域：独占中间那块，画布更大。
+    Main,
+}
+
+impl Placement {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Panel => "panel",
+            Self::Main => "main",
+        }
+    }
+
+    /// 认不出来的一律当面板：配置是给人手改的，写错词不该让应用消失。
+    fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "main" => Self::Main,
+            _ => Self::Panel,
+        }
+    }
+}
+
 /// 一个已挂载的扩展面板。
 struct ExtensionPanel {
     /// 扩展 id。
@@ -565,6 +594,9 @@ struct ExtensionPanel {
     name: String,
     /// 它专用的会话 id（`ext-<id>`）。事件按它归位。
     session: String,
+    /// 这块界面渲染在哪。切换只改这个值，`view` 始终待在这里不动 ——
+    /// 移动 Entity 会牵出重挂、重跑脚本、会话迁移一连串问题。
+    placement: Placement,
     /// 脚本 View。`None` = 还没挂上 / 挂失败。
     view: Option<gpui::Entity<zex_extension::ScriptView>>,
     /// 挂载失败的原因。
@@ -6591,7 +6623,17 @@ impl ChatView {
             .border_color(rgb(palette().border_soft))
             .overflow_hidden();
 
+        // 右键菜单里的动作要回到 ChatView，闭包拿不到 `self`，用弱引用
+        let weak = cx.entity().downgrade();
+
         for (i, tab) in rp.tabs.iter().enumerate() {
+            // 已经放到主区域的应用不占侧栏标签位：它此刻在中间那块渲染，
+            // 再在这里留一个标签会出现"点开一个已经在看的页面"
+            if let PanelTab::Extension(e) = tab {
+                if e.placement == Placement::Main {
+                    continue;
+                }
+            }
             let is_active = i == active;
             let (dot, dot_bg) = match tab {
                 PanelTab::SubAgent(p) => match p.status.as_str() {
@@ -6677,11 +6719,44 @@ impl ChatView {
                         ),
                 );
 
+            // 应用页给一个「在主区域打开」的右键入口。
+            // 不做成标签上的常驻按钮：标签本来就窄，多一个图标会把名字挤没
+            let chip: AnyElement = if let PanelTab::Extension(e) = tab {
+                let ext_id = e.id.clone();
+                let weak = weak.clone();
+                chip.context_menu(move |menu, _w, _cx| {
+                    let ext_id = ext_id.clone();
+                    let weak = weak.clone();
+                    menu.item(
+                        PopupMenuItem::new("在主区域打开").on_click(move |_, _w, cx| {
+                            if let Some(this) = weak.upgrade() {
+                                let id = ext_id.clone();
+                                this.update(cx, |this, cx| {
+                                    this.set_placement(&id, Placement::Main, cx);
+                                });
+                            }
+                        }),
+                    )
+                })
+                .into_any_element()
+            } else {
+                chip.into_any_element()
+            };
+
             tabbar = tabbar.child(chip);
         }
         tabbar = tabbar.child(div().flex_1());
 
         // ─── 当前页内容 ───
+        // `active` 可能指向一个已挪到主区域的应用（标签栏里已经不显示它），
+        // 这时候退到第一个还留在面板里的页；一个都没有就整块面板不渲染。
+        let visible = rp.tabs.iter().position(|t| match t {
+            PanelTab::Extension(e) => e.placement == Placement::Panel,
+            _ => true,
+        });
+        let Some(active) = visible else {
+            return div().into_any_element();
+        };
         let body = match &rp.tabs[active] {
             PanelTab::SubAgent(p) => self.render_agent_body(p, cx),
             PanelTab::File(f) => self.render_file_body(f),
@@ -6791,6 +6866,88 @@ impl ChatView {
             )
             .child(body)
             .into_any_element()
+    }
+
+    /// 主区域里渲染一个应用：顶部一条工具条 + 脚本界面。
+    ///
+    /// 顶部条是必须的：应用占了整块中间区域之后，用户需要一个明确的
+    /// 出口回到对话，而不是去猜侧栏哪个按钮能把它收走。
+    fn render_main_app(&self, e: &ExtensionPanel, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette();
+        let id = e.id.clone();
+        let name = e.name.clone();
+
+        let mut col = div().flex().flex_col().size_full().min_h(px(0.0));
+
+        col = col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .h(px(40.0))
+                .flex_none()
+                .border_b_1()
+                .border_color(rgb(p.border_soft))
+                .child(
+                    Icon::new(IconName::ArrowLeft)
+                        .text_size(px(14.0))
+                        .text_color(rgb(p.text_muted)),
+                )
+                .child(
+                    Button::new("ext-main-back")
+                        .ghost()
+                        .compact()
+                        .label("返回对话")
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |this, _: &ClickEvent, _w, cx| {
+                                this.set_placement(&id, Placement::Panel, cx);
+                                this.mode = ViewMode::Chat;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(p.border_soft)))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text))
+                        .child(name),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("ext-main-to-panel")
+                        .ghost()
+                        .compact()
+                        .label("收回到右侧面板")
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |this, _: &ClickEvent, _w, cx| {
+                                this.set_placement(&id, Placement::Panel, cx);
+                            }
+                        })),
+                ),
+        );
+
+        let body = match &e.view {
+            Some(view) => div()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(view.clone())
+                .into_any_element(),
+            None => div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(p.text_dim))
+                .child(e.error.clone().unwrap_or_else(|| "正在加载…".into()))
+                .into_any_element(),
+        };
+        col.child(body).into_any_element()
     }
 
     /// 扩展页：脚本画的界面，本体直接占满。
@@ -7378,6 +7535,78 @@ impl ChatView {
     /// 打开（或切到）一个扩展面板。
     ///
     /// 第一次调会建宿主、加载脚本；已存在的标签只切过去。
+    /// 当前占着主区域的那个应用。
+    ///
+    /// 同时只可能有一个：位置是互斥的，切进去一个就把上一个收回面板。
+    fn main_app(&self) -> Option<&ExtensionPanel> {
+        self.right_panel
+            .as_ref()?
+            .tabs
+            .iter()
+            .find_map(|t| match t {
+                PanelTab::Extension(e) if e.placement == Placement::Main => Some(e),
+                _ => None,
+            })
+    }
+
+    /// 把某个应用放到面板或主区域。
+    ///
+    /// 只改 `placement` 一个值：`view`（脚本界面）始终待在原来那个
+    /// `ExtensionPanel` 里，不重建、不重挂、不重跑脚本。这是这个功能
+    /// 能做到"切换是瞬时的"的原因。
+    fn set_placement(&mut self, id: &str, placement: Placement, cx: &mut Context<Self>) {
+        // 主区域只能有一个：别的应用先收回面板
+        if placement == Placement::Main {
+            if let Some(rp) = &mut self.right_panel {
+                for tab in rp.tabs.iter_mut() {
+                    if let PanelTab::Extension(e) = tab {
+                        if e.id != id && e.placement == Placement::Main {
+                            e.placement = Placement::Panel;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(rp) = &mut self.right_panel {
+            if let Some(PanelTab::Extension(e)) = rp
+                .tabs
+                .iter_mut()
+                .find(|t| matches!(t, PanelTab::Extension(e) if e.id == id))
+            {
+                e.placement = placement;
+            }
+            // 让侧栏的激活页落在还看得见的标签上
+            if let Some(first_visible) = rp.tabs.iter().position(|t| match t {
+                PanelTab::Extension(e) => e.placement == Placement::Panel,
+                _ => true,
+            }) {
+                if let Some(PanelTab::Extension(e)) = rp.tabs.get(rp.active) {
+                    if e.placement == Placement::Main {
+                        rp.active = first_visible;
+                    }
+                }
+            }
+        }
+
+        // 记进配置：下次打开还放在用户选的位置。
+        // 面板是默认值，不必写进去 —— 免得配置里堆一堆 "panel"。
+        match placement {
+            Placement::Panel => {
+                self.config.ext_placements.remove(id);
+            }
+            Placement::Main => {
+                self.config
+                    .ext_placements
+                    .insert(id.to_string(), placement.as_str().to_string());
+            }
+        }
+        if let Err(e) = zex_app::save_file_config(&self.config) {
+            self.status = format!("位置已切换，但没能记住：{e}");
+        }
+        cx.notify();
+    }
+
     fn open_extension(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(ext) = self.extensions.iter().find(|e| e.id == id).cloned() else {
             self.status = format!("没有名为 `{id}` 的应用");
@@ -7435,10 +7664,18 @@ impl ChatView {
             "失败".to_string()
         };
 
+        let placement = Placement::parse(
+            self.config
+                .ext_placements
+                .get(&ext.id)
+                .map(String::as_str)
+                .unwrap_or("panel"),
+        );
         let tab = PanelTab::Extension(ExtensionPanel {
             id: ext.id.clone(),
             name: ext.name.clone(),
             session,
+            placement,
             view,
             error,
             streaming: None,
@@ -13319,17 +13556,30 @@ impl Render for ChatView {
                     // 和消息流并排没意义
                     main = main.child(self.render_settings(tab, cx));
                 } else {
-                    main = main.child(match self.mode {
-                        ViewMode::Dashboard => self.render_dashboard(window, cx),
-                        ViewMode::Automations => self.render_automations(cx),
-                        ViewMode::Chat => {
-                            // 团队入口已经收进编辑器，底部不再挂卡片：
-                            // 它挡在消息流和输入框之间，长对话时很碍事
-                            feed_row.into_any_element()
-                        }
-                    });
-                    // 工作台模式下不需要输入框：还没决定要干什么
-                    if self.mode == ViewMode::Chat {
+                    // 放到主区域的应用只在对话上下文里占位：
+                    // 用户点「工作台」是要看工作台，不该被应用挡住
+                    let main_app = if self.mode == ViewMode::Chat {
+                        self.main_app()
+                    } else {
+                        None
+                    };
+                    if let Some(app) = main_app {
+                        main = main.child(self.render_main_app(app, cx));
+                    } else {
+                        main = main.child(match self.mode {
+                            ViewMode::Dashboard => self.render_dashboard(window, cx),
+                            ViewMode::Automations => self.render_automations(cx),
+                            ViewMode::Chat => {
+                                // 团队入口已经收进编辑器，底部不再挂卡片：
+                                // 它挡在消息流和输入框之间，长对话时很碍事
+                                feed_row.into_any_element()
+                            }
+                        });
+                    }
+                    // 工作台模式下不需要输入框：还没决定要干什么。
+                    // 主区域被应用占着时同理 —— 输入框在应用下面露一条，
+                    // 点了也发不出去（对话区不在视野里）
+                    if self.mode == ViewMode::Chat && self.main_app().is_none() {
                         // 套一层横向居中：`main` 是竖向 flex，直接放一个
                         // 带 max_w 的子元素会被拉成整宽再被裁掉，
                         // 和上面 `feed_row` 的居中方式对不齐
@@ -14627,6 +14877,31 @@ fn parse_mcp_fields(
         args,
         env: map,
     })
+}
+
+#[cfg(test)]
+mod placement {
+    use super::Placement;
+
+    #[test]
+    fn parse_recognizes_main_and_falls_back_to_panel() {
+        assert_eq!(Placement::parse("main"), Placement::Main);
+        assert_eq!(Placement::parse("MAIN"), Placement::Main);
+        assert_eq!(Placement::parse(" main "), Placement::Main);
+        // 配置是给人手改的。写错一个词不该让应用消失，
+        // 退回默认位置（面板）比拒绝启动合理
+        assert_eq!(Placement::parse("panel"), Placement::Panel);
+        assert_eq!(Placement::parse(""), Placement::Panel);
+        assert_eq!(Placement::parse("主区域"), Placement::Panel);
+        assert_eq!(Placement::parse("Main!"), Placement::Panel);
+    }
+
+    #[test]
+    fn as_str_round_trips() {
+        for p in [Placement::Panel, Placement::Main] {
+            assert_eq!(Placement::parse(p.as_str()), p, "{} 往返失败", p.as_str());
+        }
+    }
 }
 
 #[cfg(test)]
