@@ -110,6 +110,37 @@ const BUNDLED_SKILLS: &[(&str, &str)] = &[(
     include_str!("../../../skills/write-extension/skill.md"),
 )];
 
+/// 示例应用放在哪。
+///
+/// 和 `~/.zex/extensions/` 分开：那个目录里的东西会被当成"用户装的应用"
+/// 挂进侧栏。示例只是参考，不该让用户一启动就看到一个自己没装过的东西。
+pub fn examples_dir() -> std::path::PathBuf {
+    config_dir().join("examples")
+}
+
+/// 随二进制带的示例应用。
+///
+/// 和技能同一个理由编进二进制：示例演示的是当前这套 API，跟着安装包走
+/// 才不会出现"照着示例写，接口已经改名了"。从 Release 装 exe 的人手里
+/// 没有仓库，不编进去就等于没有示例。
+const BUNDLED_EXAMPLES: &[(&str, &[(&str, &str)])] = &[(
+    "demo",
+    &[
+        (
+            "gpui-shell.json",
+            include_str!("../../../examples/extensions/demo/gpui-shell.json"),
+        ),
+        (
+            "main.js",
+            include_str!("../../../examples/extensions/demo/main.js"),
+        ),
+        (
+            "icon.svg",
+            include_str!("../../../examples/extensions/demo/icon.svg"),
+        ),
+    ],
+)];
+
 /// `gpui-kit.d.ts` 落在哪个技能的目录里。
 ///
 /// 这份声明是"写扩展"这件事的附件：跟 `skill.md` 放在同一个目录，
@@ -236,6 +267,91 @@ fn install_bundled_skills(dir: &std::path::Path) {
     }
 }
 
+/// 把随程序带的示例铺到 `~/.zex/examples/`。
+///
+/// 取舍规则和 [`install_bundled_skills`] 完全一致：没改过就更新、改过就不动、
+/// 没有记录就先备份。区别只在载体——技能是一个 `skill.md`，示例是一个目录里
+/// 的几个文件，所以状态键带上文件名。
+fn install_bundled_examples(dir: &std::path::Path) {
+    let state_path = dir.join(BUNDLE_STATE);
+    let mut state = read_bundle_state(&state_path);
+    let mut dirty = false;
+
+    for (id, files) in BUNDLED_EXAMPLES {
+        let app_dir = dir.join(id);
+        for (name, body) in *files {
+            // 键带目录名：不同示例里可能有同名的 `main.js`
+            let key = format!("{id}/{name}");
+            let path = app_dir.join(name);
+            let want = fnv1a(body);
+            let existing = std::fs::read_to_string(&path).ok();
+
+            let decision = match &existing {
+                None => Decision::Write,
+                Some(text) => {
+                    let have = fnv1a(text);
+                    if have == want {
+                        state.insert(key.clone(), want);
+                        dirty = true;
+                        continue;
+                    }
+                    match state.get(&key) {
+                        Some(recorded) if *recorded == have => Decision::Write,
+                        Some(_) => Decision::KeepUserEdited,
+                        None => Decision::Migrate,
+                    }
+                }
+            };
+
+            match decision {
+                Decision::Write => {
+                    if let Err(e) = std::fs::create_dir_all(&app_dir) {
+                        tracing::warn!(example = id, error = %e, "无法创建示例目录");
+                        continue;
+                    }
+                    if let Err(e) = std::fs::write(&path, body) {
+                        tracing::warn!(example = id, file = name, error = %e, "无法写入示例");
+                        continue;
+                    }
+                    state.insert(key, want);
+                    dirty = true;
+                }
+                Decision::KeepUserEdited => {
+                    tracing::debug!(example = id, file = name, "示例被用户改过，保留原样");
+                }
+                Decision::Migrate => {
+                    if let Err(e) = std::fs::create_dir_all(&app_dir) {
+                        tracing::warn!(example = id, error = %e, "无法创建示例目录");
+                        continue;
+                    }
+                    let backup = app_dir.join(format!("{name}.bundled-backup"));
+                    if let Some(old) = &existing {
+                        let _ = std::fs::write(&backup, old);
+                    }
+                    if let Err(e) = std::fs::write(&path, body) {
+                        tracing::warn!(example = id, file = name, error = %e, "无法写入示例");
+                        continue;
+                    }
+                    tracing::info!(
+                        example = id,
+                        file = name,
+                        backup = %backup.display(),
+                        "内置示例已升级，旧内容已备份"
+                    );
+                    state.insert(key, want);
+                    dirty = true;
+                }
+            }
+        }
+    }
+
+    if dirty {
+        if let Ok(text) = serde_json::to_string_pretty(&state) {
+            let _ = std::fs::write(&state_path, text);
+        }
+    }
+}
+
 /// 一次写入的取舍。
 enum Decision {
     /// 没改过 / 不存在：写新版。
@@ -270,6 +386,13 @@ pub fn load_skills() -> std::sync::Arc<zex_skill::SkillRegistry> {
     // 首次运行时建好目录：用户要放技能文件进去，得先有个地方放
     let _ = std::fs::create_dir_all(&dir);
     install_bundled_skills(&dir);
+
+    // 示例应用和技能同一时机铺开。它不参与技能加载（技能库只认 skill.md），
+    // 放在这里是因为"启动时把内置的东西摆好"应该只有一个入口，
+    // 散落到各个调用点迟早漏掉一处。
+    let examples = examples_dir();
+    let _ = std::fs::create_dir_all(&examples);
+    install_bundled_examples(&examples);
     // 脚本 API 的声明也铺在同一层：模型读技能时在同一目录就能拿到
     // 当前运行时的全部 API，不必先"打开某个扩展"才有一份。
     // 失败只记警告 —— 技能加载不该因为磁盘问题整体失败。
@@ -1394,6 +1517,83 @@ mod skills_tests {
     /// 内置技能现在落在哪：`<dir>/<名字>/skill.md`。
     fn bundled_path(dir: &std::path::Path) -> std::path::PathBuf {
         dir.join("write-extension").join(zex_skill::SKILL_FILE)
+    }
+
+    /// 示例应用要铺到 `examples/<id>/`，每个文件都在。
+    #[test]
+    fn bundled_examples_are_installed() {
+        let dir = temp_dir("examples");
+        install_bundled_examples(&dir);
+
+        let demo = dir.join("demo");
+        for name in ["gpui-shell.json", "main.js", "icon.svg"] {
+            let p = demo.join(name);
+            assert!(p.exists(), "示例缺少 {name}");
+            let body = std::fs::read_to_string(&p).unwrap();
+            assert!(!body.is_empty(), "示例 {name} 是空的");
+        }
+        // 清单必须是能解析的 JSON，且 id 与目录名一致 ——
+        // 否则宿主扫不到它，用户复制过去也打不开
+        let manifest = std::fs::read_to_string(demo.join("gpui-shell.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(v["id"], "demo");
+        assert_eq!(v["entry"], "main.js");
+        assert!(dir.join(BUNDLE_STATE).exists(), "应记下铺的版本");
+    }
+
+    /// 用户改过的示例不能被覆盖。
+    #[test]
+    fn edited_example_is_kept() {
+        let dir = temp_dir("examples-edit");
+        install_bundled_examples(&dir);
+
+        let main = dir.join("demo").join("main.js");
+        std::fs::write(&main, "// 我改的\n").unwrap();
+
+        install_bundled_examples(&dir);
+
+        assert_eq!(
+            std::fs::read_to_string(&main).unwrap(),
+            "// 我改的\n",
+            "用户改过的示例不该被新版覆盖"
+        );
+    }
+
+    /// 没改过的照常升级。
+    #[test]
+    fn unmodified_example_is_upgraded() {
+        let dir = temp_dir("examples-upgrade");
+        install_bundled_examples(&dir);
+        let main = dir.join("demo").join("main.js");
+
+        // 模拟旧版铺下去、用户没碰：内容和记录一起换掉
+        std::fs::write(&main, "// 旧版\n").unwrap();
+        let mut state = read_bundle_state(&dir.join(BUNDLE_STATE));
+        state.insert("demo/main.js".into(), fnv1a("// 旧版\n"));
+        std::fs::write(
+            dir.join(BUNDLE_STATE),
+            serde_json::to_string(&state).unwrap(),
+        )
+        .unwrap();
+
+        install_bundled_examples(&dir);
+        let now = std::fs::read_to_string(&main).unwrap();
+        assert_ne!(now, "// 旧版\n", "没改过的示例应被升级");
+        assert!(
+            now.contains("View") || now.contains("gpui-kit"),
+            "内容不对: {now}"
+        );
+    }
+
+    /// 示例不能铺进 extensions/：那会让侧栏凭空多出一个应用。
+    #[test]
+    fn examples_dir_is_not_the_extensions_dir() {
+        assert_ne!(
+            examples_dir().file_name().unwrap(),
+            "extensions",
+            "示例目录与已装应用目录必须是两个地方"
+        );
+        assert_eq!(examples_dir().file_name().unwrap(), "examples");
     }
 
     #[test]

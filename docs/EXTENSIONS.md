@@ -18,11 +18,15 @@
 └── icon.svg            # 可选，侧边栏显示的那个图标
 ```
 
-把 `examples/extensions/demo` 整个目录拷到 `~/.zex/extensions/` 就能看到它：
+随程序带了一个示例，启动时铺到 `~/.zex/examples/demo/`（它编在二进制里，
+装 exe 的人也有）。想看到它，把目录拷进已装应用的地方：
 
 ```bash
-cp -r examples/extensions/demo ~/.zex/extensions/
+cp -r ~/.zex/examples/demo ~/.zex/extensions/
 ```
+
+示例放在 `examples/` 而不是直接铺进 `extensions/`：后者的内容会被当成
+"用户装好的应用"挂进侧栏，没人希望一启动就多出一个自己没装过的东西。
 
 然后在「设置 → 应用」里点「打开」。
 
@@ -288,7 +292,7 @@ export default class App extends View {
 
 ## 示例扩展的自检面板
 
-`examples/extensions/demo` 不是"最小示例"，是一张**自检表**：每行一个能力，
+`~/.zex/examples/demo` 不是"最小示例"，是一张**自检表**：每行一个能力，
 右边是此刻的真实返回值。哪一环断了，哪一行就是空的或灰的。
 
 | 行 | 右边显示 | 断在这里说明 |
