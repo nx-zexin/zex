@@ -91,28 +91,59 @@ fn expand_home(path: &str) -> String {
 /// 相对路径按 `cwd` 解析成绝对路径；已经是绝对的则原样返回。
 ///
 /// 不走 `canonicalize`：那个要求路径**存在**，而写文件的目标经常还不存在。
-/// 这里只做字符串层面的归一（拼 cwd、去掉 `./` 和多余的 `/`）。
+/// 也不走 `Path`/`PathBuf` 的 components：那些的语义随平台变（Windows 上
+/// `/work/proj` 不算绝对路径、分隔符是 `\`），而范围判定必须在三个平台上
+/// 给出同一个结论。所以这里是纯字符串处理，最后统一成 `/` 分隔。
 fn absolutize(path: &str, cwd: &Path) -> String {
     let expanded = expand_home(path);
-    let joined = if Path::new(&expanded).is_absolute() {
-        PathBuf::from(&expanded)
+    let joined = if looks_absolute(&expanded) {
+        expanded
     } else {
-        cwd.join(&expanded)
+        let base = cwd.to_string_lossy();
+        if base.is_empty() {
+            expanded
+        } else {
+            format!("{}/{}", base.trim_end_matches(['/', '\\']), expanded)
+        }
     };
-    let mut out = PathBuf::new();
-    for part in joined.components() {
-        match part {
-            std::path::Component::CurDir => {}
-            // `..` 必须在这里吃掉。留着的话 `/work/proj/../etc/passwd`
-            // 会原样去比 glob，而 `**` 能匹配中间任意段 —— 于是"范围外"
-            // 的路径被判成范围内，整个范围声明就形同虚设
-            std::path::Component::ParentDir => {
+    normalize(&joined)
+}
+
+/// 这个路径是不是"从根开始"。
+///
+/// 不能用 `Path::is_absolute`：Windows 上 `/work/proj` 不是绝对路径，
+/// 会被拼上 cwd 变成 `C:\cwd\work\proj`，于是范围里写的 `/work/proj/**`
+/// 一条也匹配不上 —— 用户配好的范围在 Windows 上直接失效。
+/// 范围声明本来就是字符串，这里也按字符串判。
+fn looks_absolute(p: &str) -> bool {
+    p.starts_with('/')
+        || p.starts_with('\\')
+        // `C:\x`、`C:/x`、`C:` 都算
+        || (p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':')
+}
+
+/// 路径归一：统一分隔符、去掉 `.`、吃掉 `..`。
+///
+/// `..` 必须在这里吃掉。留着的话 `/work/proj/../etc/passwd` 会原样去比
+/// glob，而 `**` 能匹配中间任意段 —— 于是"范围外"的路径被判成范围内，
+/// 整个范围声明就形同虚设。
+///
+/// 盘符段（`C:`）按普通段保留，结果形如 `C:/work/proj/x`。
+fn normalize(path: &str) -> String {
+    let absolute = path.starts_with('/') || path.starts_with('\\');
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                // 弹出上一段。已经到根时 `..` 不再有意义，直接忽略
                 out.pop();
             }
-            other => out.push(other.as_os_str()),
+            other => out.push(other),
         }
     }
-    out.to_string_lossy().into_owned()
+    let body = out.join("/");
+    if absolute { format!("/{body}") } else { body }
 }
 
 #[cfg(test)]
@@ -126,6 +157,66 @@ mod tests {
             shell: vec!["mv".into(), "mkdir".into()],
             network: false,
         }
+    }
+
+    #[test]
+    fn windows_style_paths_normalize_like_unix() {
+        // Windows 上 `Path::is_absolute("/x")` 是 false、分隔符是 `\\`。
+        // 位置判定走纯字符串归一，所以两边必须给出同样结论。
+        let s = AutoScope {
+            write: vec!["C:/work/proj/**".into()],
+            shell: vec![],
+            network: false,
+        };
+        let cwd = Path::new(r"C:\work\proj");
+        assert!(
+            allows(
+                &s,
+                "fs_write",
+                &json!({"path": r"C:\work\proj\src\main.rs"}),
+                cwd
+            ),
+            "反斜杠路径应归一成 / 后匹配"
+        );
+        assert!(
+            allows(&s, "fs_write", &json!({"path": "src/main.rs"}), cwd),
+            "相对路径拼 cwd 后应匹配"
+        );
+    }
+
+    #[test]
+    fn unix_style_absolute_path_is_not_joined_with_cwd() {
+        // 这是 Windows CI 上挂掉的那两个用例的根因：
+        // `/work/proj/...` 被 Path::is_absolute 判成相对，拼上 cwd 后错位
+        let cwd = Path::new("/work/proj");
+        assert_eq!(
+            absolutize("/work/proj/src/main.rs", cwd),
+            "/work/proj/src/main.rs"
+        );
+        assert_eq!(absolutize("src/main.rs", cwd), "/work/proj/src/main.rs");
+        assert_eq!(absolutize("./src/./main.rs", cwd), "/work/proj/src/main.rs");
+    }
+
+    #[test]
+    fn parent_dir_cannot_escape_the_range() {
+        // `..` 必须吃掉，否则范围外的路径会被判成范围内
+        let cwd = Path::new("/work/proj");
+        let escaped = absolutize("/work/proj/../etc/passwd", cwd);
+        assert_eq!(escaped, "/work/etc/passwd");
+        let s = AutoScope {
+            write: vec!["/work/proj/**".into()],
+            shell: vec![],
+            network: false,
+        };
+        assert!(
+            !allows(
+                &s,
+                "fs_write",
+                &json!({"path": "/work/proj/../etc/passwd"}),
+                cwd
+            ),
+            "跳出范围的路径不能被放行"
+        );
     }
 
     #[test]
