@@ -924,6 +924,14 @@ struct ChatView {
     pf_key_env: Entity<InputState>,
     /// 新模型名。
     pf_model: Entity<InputState>,
+    /// MCP 服务表单：外层 `Some` 表示表单打开，内层是正在编辑的服务名
+    /// （`None` 表示新增）。
+    mcp_form: Option<Option<String>>,
+    /// MCP 表单的输入框。
+    mf_name: Entity<InputState>,
+    mf_command: Entity<InputState>,
+    mf_args: Entity<InputState>,
+    mf_env: Entity<InputState>,
     /// 正在编辑参数的模型：`(provider, model)`。
     editing_params_for: Option<(String, String)>,
     /// 参数表单：温度、最大输出 token。
@@ -1115,6 +1123,16 @@ impl ChatView {
         let pf_key_env =
             cx.new(|cx| InputState::new(window, cx).placeholder("环境变量名，如 DEEPSEEK_API_KEY"));
         let pf_model = cx.new(|cx| InputState::new(window, cx).placeholder("模型名，如 gpt-4o"));
+        // MCP 表单：常驻，打开时填值
+        let mf_name = cx.new(|cx| InputState::new(window, cx).placeholder("服务名，如 filesystem"));
+        let mf_command =
+            cx.new(|cx| InputState::new(window, cx).placeholder("npx / uvx / 绝对路径"));
+        let mf_args = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("空格分隔，如 -y @modelcontextprotocol/server-filesystem /tmp")
+        });
+        let mf_env =
+            cx.new(|cx| InputState::new(window, cx).placeholder("可选，空格分隔的 KEY=VALUE"));
         let md_provider_q = cx
             .new(|cx| InputState::new(window, cx).placeholder("搜索 provider，如 deepseek / kimi"));
         let md_model_q =
@@ -1476,6 +1494,11 @@ impl ChatView {
             pf_base_url,
             pf_key_env,
             pf_model,
+            mcp_form: None,
+            mf_name,
+            mf_command,
+            mf_args,
+            mf_env,
             editing_params_for: None,
             pf_temperature,
             pf_max_tokens,
@@ -11038,6 +11061,193 @@ impl ChatView {
     }
 
     /// MCP 页：连接状态 + 配置示例。
+    /// 打开 MCP 表单。`name` 为 `None` 表示新增。
+    fn open_mcp_form(&mut self, name: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let (command, args, env) = match &name {
+            Some(n) => match self.config.mcp_servers.get(n) {
+                Some(c) => (
+                    c.command.clone(),
+                    c.args.join(" "),
+                    c.env
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                None => Default::default(),
+            },
+            None => Default::default(),
+        };
+        let name_val = name.clone().unwrap_or_default();
+
+        self.mf_name
+            .update(cx, |st, cx| st.set_value(name_val, window, cx));
+        self.mf_command
+            .update(cx, |st, cx| st.set_value(command, window, cx));
+        self.mf_args
+            .update(cx, |st, cx| st.set_value(args, window, cx));
+        self.mf_env
+            .update(cx, |st, cx| st.set_value(env, window, cx));
+
+        self.mcp_form = Some(name);
+        cx.notify();
+    }
+
+    /// 保存 MCP 表单。
+    ///
+    /// 参数与环境变量用空格分隔。含空格的路径（`C:\Program Files\…`）
+    /// 这样填会断，那种情况得直接改 `config.json` —— 与其在这里做一个
+    /// 半吊子的引号解析器，不如把边界说清楚。
+    fn save_mcp_form(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = self.mcp_form.clone() else {
+            return;
+        };
+        let name = self.mf_name.read(cx).value().trim().to_string();
+        let command = self.mf_command.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.status = "填一个服务名，用来在工具列表里区分".into();
+            cx.notify();
+            return;
+        }
+        if command.is_empty() {
+            self.status = "填要启动的命令，例如 npx 或 uvx".into();
+            cx.notify();
+            return;
+        }
+        // 改名之外，撞名一律拒绝：静默覆盖别人配好的服务不是好事
+        if editing.as_deref() != Some(name.as_str()) && self.config.mcp_servers.contains_key(&name)
+        {
+            self.status = format!("已经有名为 `{name}` 的服务了");
+            cx.notify();
+            return;
+        }
+        // 改名：把旧键删掉，否则会留下一份重复配置
+        if let Some(old) = &editing {
+            if old != &name {
+                self.config.mcp_servers.remove(old);
+            }
+        }
+
+        let args_text = self.mf_args.read(cx).value().to_string();
+        let env_text = self.mf_env.read(cx).value().to_string();
+        let server = match parse_mcp_fields(&command, &args_text, &env_text) {
+            Ok(s) => s,
+            Err(e) => {
+                self.status = e;
+                cx.notify();
+                return;
+            }
+        };
+
+        self.config.mcp_servers.insert(name.clone(), server);
+        self.mcp_form = None;
+        self.persist_config(format!("已保存 MCP 服务 `{name}`"), cx);
+        // 立刻试连一次：连不上要现在就知道，而不是等重启后
+        self.reconnect_mcp(cx);
+    }
+
+    /// 删除一个 MCP 服务。
+    fn remove_mcp(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.config.mcp_servers.remove(name);
+        self.mcp_status.retain(|s| s.name != name);
+        self.persist_config(format!("已删除 MCP 服务 `{name}`"), cx);
+        self.reconnect_mcp(cx);
+    }
+
+    /// MCP 表单。
+    fn render_mcp_form(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette();
+        let editing = self.mcp_form.clone().flatten();
+        let title = match &editing {
+            Some(n) => format!("编辑 MCP 服务 · {n}"),
+            None => "添加 MCP 服务".into(),
+        };
+
+        let field = |label: &str, input: Entity<InputState>, hint: &str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.text_muted))
+                        .child(label.to_string()),
+                )
+                .child(Input::new(&input))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.text_dim))
+                        .child(hint.to_string()),
+                )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(p.brand))
+            .bg(rgb(p.bg_main))
+            .p_4()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.text))
+                    .child(title),
+            )
+            .child(field(
+                "服务名",
+                self.mf_name.clone(),
+                "只用于界面显示，改动等于改名",
+            ))
+            .child(field(
+                "启动命令",
+                self.mf_command.clone(),
+                "npx、uvx、python 或可执行文件的绝对路径",
+            ))
+            .child(field(
+                "参数",
+                self.mf_args.clone(),
+                "空格分隔。含空格的路径请直接编辑 config.json",
+            ))
+            .child(field(
+                "环境变量",
+                self.mf_env.clone(),
+                "可选，空格分隔的 KEY=VALUE",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("mcp-form-cancel")
+                            .ghost()
+                            .compact()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.mcp_form = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("mcp-form-save")
+                            .primary()
+                            .compact()
+                            .label("保存")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.save_mcp_form(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_settings_mcp(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut col = div()
             .flex()
@@ -11058,6 +11268,17 @@ impl ChatView {
                     )
                     .child(div().flex_1())
                     .child(
+                        Button::new("mcp-add")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Plus)
+                            .label("添加服务")
+                            .tooltip("填命令与参数，保存后试连一次")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_mcp_form(None, window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new("mcp-reconnect")
                             .ghost()
                             .compact()
@@ -11068,14 +11289,18 @@ impl ChatView {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(palette().text_dim))
-                    .child("在 config.json 的 mcp_servers 里声明；每个服务是独立子进程"),
-            );
+            .child(div().text_xs().text_color(rgb(palette().text_dim)).child(
+                "每个服务是一个独立子进程，由 Zex 启动并通过 stdio 通信。\
+                         增删或改动后，其工具要在重启 Zex 后才进入可用工具集；\
+                         连接状态则是立即刷新的。",
+            ));
 
-        if self.config.mcp_servers.is_empty() {
+        // 表单打开了就先显示表单，避免它在长列表下面看不见
+        if self.mcp_form.is_some() {
+            col = col.child(self.render_mcp_form(cx));
+        }
+
+        if self.config.mcp_servers.is_empty() && self.mcp_form.is_none() {
             col = col
                 .child(
                     div()
@@ -11098,7 +11323,7 @@ impl ChatView {
                                 .text_xs()
                                 .line_height(px(20.0))
                                 .text_color(rgb(palette().text_muted))
-                                .child("在 ~/.zex/config.json 里加一段，重启后生效："),
+                                .child("点右上角「添加服务」填写命令即可。等价的 JSON 形如："),
                         )
                         .child(
                             TextView::markdown(
@@ -11145,7 +11370,32 @@ impl ChatView {
                                         .text_color(rgb(palette().text))
                                         .child(name.clone()),
                                 )
-                                .child(pill(label, bg, dot)),
+                                .child(pill(label, bg, dot))
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new(ElementId::Name(format!("mcp-edit-{name}").into()))
+                                        .ghost()
+                                        .compact()
+                                        .label("编辑")
+                                        .on_click(cx.listener({
+                                            let n = name.clone();
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                this.open_mcp_form(Some(n.clone()), window, cx);
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new(ElementId::Name(format!("mcp-del-{name}").into()))
+                                        .ghost()
+                                        .compact()
+                                        .label("删除")
+                                        .on_click(cx.listener({
+                                            let n = name.clone();
+                                            move |this, _: &ClickEvent, _w, cx| {
+                                                this.remove_mcp(&n, cx);
+                                            }
+                                        })),
+                                ),
                         )
                         .child(
                             div()
@@ -14341,6 +14591,94 @@ fn launch(cfg: zex_app::config::ResolvedConfig, cx: &mut gpui::App) {
         }
     })
     .detach();
+}
+
+/// 把 MCP 表单里的文本解析成服务配置。
+///
+/// 参数与环境变量都用空格分隔。做成自由函数是为了能测：
+/// `KEY=VALUE` 的边界（缺等号、空键、空值）很容易写错，
+/// 而它在 UI 里，不抽出来就只能靠手点。
+fn parse_mcp_fields(
+    command: &str,
+    args: &str,
+    env: &str,
+) -> std::result::Result<zex_mcp::ServerConfig, String> {
+    let command = command.trim().to_string();
+    if command.is_empty() {
+        return Err("填要启动的命令，例如 npx 或 uvx".into());
+    }
+
+    let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+
+    let mut map = std::collections::HashMap::new();
+    for kv in env.split_whitespace() {
+        match kv.split_once('=') {
+            Some((k, v)) if !k.is_empty() => {
+                map.insert(k.to_string(), v.to_string());
+            }
+            _ => return Err(format!("环境变量要写成 KEY=VALUE，`{kv}` 不是")),
+        }
+    }
+
+    Ok(zex_mcp::ServerConfig {
+        command,
+        args,
+        env: map,
+    })
+}
+
+#[cfg(test)]
+mod mcp_form {
+
+    #[test]
+    fn mcp_fields_parse_args_and_env() {
+        let s = super::parse_mcp_fields(
+            "npx",
+            "-y @modelcontextprotocol/server-filesystem /tmp",
+            "API_KEY=abc DEBUG=1",
+        )
+        .unwrap();
+        assert_eq!(s.command, "npx");
+        assert_eq!(
+            s.args,
+            vec![
+                "-y".to_string(),
+                "@modelcontextprotocol/server-filesystem".to_string(),
+                "/tmp".to_string()
+            ]
+        );
+        assert_eq!(s.env.get("API_KEY").map(String::as_str), Some("abc"));
+        assert_eq!(s.env.get("DEBUG").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn mcp_fields_allow_empty_args_and_env() {
+        let s = super::parse_mcp_fields("uvx", "", "  ").unwrap();
+        assert!(s.args.is_empty());
+        assert!(s.env.is_empty());
+    }
+
+    #[test]
+    fn mcp_fields_reject_bad_env() {
+        // 少了等号、或者键为空，都该明确报错而不是塞个奇怪的变量进去
+        for bad in ["NOEQUALS", "=onlyvalue", "OK=1 BROKEN"] {
+            let e = super::parse_mcp_fields("npx", "", bad).unwrap_err();
+            assert!(e.contains("KEY=VALUE"), "错误信息没说清格式: {e}");
+        }
+    }
+
+    #[test]
+    fn mcp_fields_reject_empty_command() {
+        let e = super::parse_mcp_fields("   ", "", "").unwrap_err();
+        assert!(e.contains("命令"), "错误信息没说缺什么: {e}");
+    }
+
+    #[test]
+    fn mcp_fields_value_may_contain_equals() {
+        // base64 之类以 = 结尾的值很常见，只能按第一个 = 切
+        let s = super::parse_mcp_fields("npx", "", "TOKEN=abc==").unwrap();
+        assert_eq!(s.env.get("TOKEN").map(String::as_str), Some("abc=="));
+    }
 }
 
 #[cfg(test)]
