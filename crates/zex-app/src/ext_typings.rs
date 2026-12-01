@@ -29,6 +29,30 @@ use std::path::{Path, PathBuf};
 /// 与 `gpui-shell` 的常量对齐：编辑器按前缀找文件，这里沿用同一个名字。
 pub const FILE_NAME: &str = "gpui-kit.d.ts";
 
+/// 声明文件的完整内容：组件库 + 宿主接口。
+///
+/// `gpui_shell::type_declarations` 只覆盖静态注册的组件库
+/// （`gpui-kit`、`gpui-base` 等）。宿主接口是**按应用动态注册**的
+/// （模块名形如 `zex.<id>`），不在那份清单里 —— 于是模型翻开这个文件
+/// 查不到 `dbExec`，会认定"这版运行时没有暴露数据库"，改用文件读写绕开。
+///
+/// 所以在末尾补一段宿主接口，模块名用 `zex.my-app` 作占位，
+/// 正文与运行时注册的完全同源（`HOST_API_BODY`），不会各说各话。
+fn build_declarations() -> String {
+    let mut text = gpui_shell::type_declarations(&gpui_shell::FrozenComponentRegistry::default());
+    text.push_str(
+        "\n/**\n \
+         * 宿主接口。模块名里的 `my-app` 是占位，实际是你自己的应用 id\n \
+         * （清单里的 `id` 字段），即 `zex.<id>`。\n \
+         * 这份声明与运行时注册的是同一份文本。\n \
+         */\n\
+         declare module \"zex.my-app\" {\n",
+    );
+    text.push_str(zex_extension::host::HOST_API_BODY);
+    text.push_str("}\n");
+    text
+}
+
 /// 写一份声明到 `dir/gpui-kit.d.ts`，内容与当前运行时一致。
 ///
 /// 只在内容变化时才落盘：每次启动都重写一遍，除了让文件时间戳乱跳没有
@@ -37,7 +61,7 @@ pub const FILE_NAME: &str = "gpui-kit.d.ts";
 /// 返回写到的路径；内容没变时也返回路径（文件已经是对的）。
 pub fn write_api_declarations(dir: &Path) -> std::io::Result<PathBuf> {
     let path = dir.join(FILE_NAME);
-    let text = gpui_shell::type_declarations(&gpui_shell::FrozenComponentRegistry::default());
+    let text = build_declarations();
 
     // 内容一样就不碰：省一次写盘，也保住文件的修改时间
     if let Ok(existing) = std::fs::read_to_string(&path) {
@@ -79,6 +103,15 @@ mod tests {
         // 关键 API 得在里面，否则模型查不到就还是会猜
         for needle in ["v_flex", "on_click", "read_from_clipboard", "View"] {
             assert!(text.contains(needle), "声明里找不到 `{needle}`");
+        }
+        // 宿主接口也必须在这份文件里。gpui-shell 只导出组件库，
+        // 缺了这段，模型查 `dbExec` 会扑空并断定"运行时没暴露"。
+        assert!(
+            text.contains("declare module \"zex.my-app\""),
+            "缺宿主接口模块声明"
+        );
+        for needle in ["dbExec", "dbQuery", "dbBatch", "ask", "httpRequest"] {
+            assert!(text.contains(needle), "宿主接口里找不到 `{needle}`");
         }
     }
 

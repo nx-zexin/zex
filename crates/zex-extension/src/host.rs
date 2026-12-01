@@ -406,6 +406,114 @@ fn ensure_clipboard(
          或在「设置 → 应用」里允许"
     )))
 }
+/// 宿主接口的 TypeScript 声明正文（`export function …` 这一段）。
+///
+/// 抽成常量是因为它有两个去处，且必须是同一份文本：
+///
+/// 1. 注册模块时交给 gpui-shell，用来校验"声明与实现一致"；
+/// 2. 写进技能目录的 `gpui-kit.d.ts`，供模型写应用时查。
+///
+/// 第 2 条是后来补的。那份 `.d.ts` 来自 gpui-shell，只含组件库
+/// （`gpui-kit`、`gpui-base` 等），不含宿主动态注册的 `zex.<id>` 模块。
+/// 模型照着它查 `dbExec` 查不到，就会得出"这版运行时没有暴露"的结论，
+/// 转而用文件或其它方式绕开 —— 而实际上数据库接口一直都在。
+pub const HOST_API_BODY: &str = "\
+/** 向 agent 提一个问题，等这一轮说完再返回。 */\n\
+export function ask(prompt: string): Promise<string>;\n\
+/** 本扩展的会话 id。 */\n\
+export function session(): string;\n\
+/** 本扩展的显示名。 */\n\
+export function name(): string;\n\
+/** 最近一次 ask() 的回复（可同步读）。 */\n\
+export function reply(): string;\n\
+/** 是否有 ask() 还在等回包。 */\n\
+/**\n\
+* 发一个 HTTP 请求。只支持 http/https，不自动跟随重定向。\n\
+* 域名必须在清单的 capabilities.network.hosts 里，且经用户批准。\n\
+*/\n\
+export function httpRequest(spec: {\n\
+url: string;\n\
+method?: string;\n\
+headers?: [string, string][] | Record<string, string>;\n\
+body?: string;\n\
+timeout_ms?: number;\n\
+}): Promise<{\n\
+status: number;\n\
+ok: boolean;\n\
+headers: [string, string][];\n\
+body: string;\n\
+truncated: boolean;\n\
+}>;\n\
+/** 连一个 TCP 端口，返回连接编号。 */\n\
+export function tcpConnect(host: string, port: number): Promise<string>;\n\
+/** 往 TCP 连接写字符串，返回写入字节数。 */\n\
+export function tcpSend(id: string, data: string): Promise<number>;\n\
+/** 读一条：{ type, data, closed }。超时会 reject。 */\n\
+export function tcpRecv(\n\
+id: string,\n\
+timeout_ms?: number,\n\
+): Promise<{ type: string; data: string; closed: boolean }>;\n\
+/** 关闭 TCP 连接。 */\n\
+export function tcpClose(id: string): Promise<boolean>;\n\
+/** 连一个 WebSocket（ws/wss），返回连接编号。 */\n\
+export function wsConnect(url: string): Promise<string>;\n\
+/** 发一条文本。 */\n\
+export function wsSend(id: string, text: string): Promise<void>;\n\
+/** 收一条：{ type, data, closed }，type 为 text/binary/close。 */\n\
+export function wsRecv(\n\
+id: string,\n\
+timeout_ms?: number,\n\
+): Promise<{ type: string; data: string; closed: boolean }>;\n\
+/** 关闭 WebSocket。 */\n\
+export function wsClose(id: string): Promise<boolean>;\n\
+export function busy(): boolean;\n\
+/**\n\
+* 执行一条写语句（INSERT / UPDATE / DELETE / DDL）。\n\
+* 返回受影响行数与最后插入的 rowid。\n\
+*/\n\
+export function dbExec(\n\
+sql: string,\n\
+params?: unknown[],\n\
+): Promise<{ changes: number; lastInsertId: number }>;\n\
+/**\n\
+* 查询，返回按列名组织的对象数组。一次最多 5000 行。\n\
+*/\n\
+export function dbQuery(\n\
+sql: string,\n\
+params?: unknown[],\n\
+): Promise<Array<Record<string, unknown>>>;\n\
+/**\n\
+* 同一个事务里跑多条写语句；任一条失败整体回滚。\n\
+*/\n\
+export function dbBatch(\n\
+statements: Array<{ sql: string; params?: unknown[] }>,\n\
+): Promise<Array<{ changes: number; lastInsertId: number }>>;\n\
+/**\n\
+* 剪贴板里如果有**图片**，把它存成本机缩略文件并返回句柄；没有就是 null。\n\
+* 返回的 path 可以直接交给 image() 画出来。\n\
+*/\n\
+export function captureClipboardImage(): {\n\
+path: string;\n\
+width: number;\n\
+height: number;\n\
+bytes: number;\n\
+} | null;\n\
+/** 把 captureClipboardImage 存下的图放回剪贴板。 */\n\
+export function putClipboardImage(path: string): boolean;\n\
+/**\n\
+* 取走后台线程捕获到的全部剪贴板变化（取一次就清空）。\n\
+* 窗口不可见时主线程不跑定时器，靠这个接口才不会漏掉中间的复制。\n\
+*/\n\
+export function drainClipboard(): Array<{\n\
+kind: string;\n\
+body: string;\n\
+width: number;\n\
+height: number;\n\
+atMs: number;\n\
+}>;\n\
+/** 后台监视线程是否在跑（只有 Linux/Wayland 会起）。 */\n\
+export function clipboardWatching(): boolean;\n\
+";
 
 /// 给脚本用的宿主模块。
 ///
@@ -447,104 +555,7 @@ fn zex_module(
     let title = ext.name.clone();
 
     HostModule::new(module_name(&ext.id))
-        .declarations(format!(
-            "/** {title} 的宿主接口。 */\n\
-             /** 向 agent 提一个问题，等这一轮说完再返回。 */\n\
-             export function ask(prompt: string): Promise<string>;\n\
-             /** 本扩展的会话 id。 */\n\
-             export function session(): string;\n\
-             /** 本扩展的显示名。 */\n\
-             export function name(): string;\n\
-             /** 最近一次 ask() 的回复（可同步读）。 */\n\
-             export function reply(): string;\n\
-             /** 是否有 ask() 还在等回包。 */\n\
-             /**\n\
-              * 发一个 HTTP 请求。只支持 http/https，不自动跟随重定向。\n\
-              * 域名必须在清单的 capabilities.network.hosts 里，且经用户批准。\n\
-              */\n\
-             export function httpRequest(spec: {{\n\
-               url: string;\n\
-               method?: string;\n\
-               headers?: [string, string][] | Record<string, string>;\n\
-               body?: string;\n\
-               timeout_ms?: number;\n\
-             }}): Promise<{{\n\
-               status: number;\n\
-               ok: boolean;\n\
-               headers: [string, string][];\n\
-               body: string;\n\
-               truncated: boolean;\n\
-             }}>;\n\
-             /** 连一个 TCP 端口，返回连接编号。 */\n\
-             export function tcpConnect(host: string, port: number): Promise<string>;\n\
-             /** 往 TCP 连接写字符串，返回写入字节数。 */\n\
-             export function tcpSend(id: string, data: string): Promise<number>;\n\
-             /** 读一条：{{ type, data, closed }}。超时会 reject。 */\n\
-             export function tcpRecv(\n\
-               id: string,\n\
-               timeout_ms?: number,\n\
-             ): Promise<{{ type: string; data: string; closed: boolean }}>;\n\
-             /** 关闭 TCP 连接。 */\n\
-             export function tcpClose(id: string): Promise<boolean>;\n\
-             /** 连一个 WebSocket（ws/wss），返回连接编号。 */\n\
-             export function wsConnect(url: string): Promise<string>;\n\
-             /** 发一条文本。 */\n\
-             export function wsSend(id: string, text: string): Promise<void>;\n\
-             /** 收一条：{{ type, data, closed }}，type 为 text/binary/close。 */\n\
-             export function wsRecv(\n\
-               id: string,\n\
-               timeout_ms?: number,\n\
-             ): Promise<{{ type: string; data: string; closed: boolean }}>;\n\
-             /** 关闭 WebSocket。 */\n\
-             export function wsClose(id: string): Promise<boolean>;\n\
-             export function busy(): boolean;\n\
-             /**\n\
-              * 执行一条写语句（INSERT / UPDATE / DELETE / DDL）。\n\
-              * 返回受影响行数与最后插入的 rowid。\n\
-              */\n\
-             export function dbExec(\n\
-               sql: string,\n\
-               params?: unknown[],\n\
-             ): Promise<{{ changes: number; lastInsertId: number }}>;\n\
-             /**\n\
-              * 查询，返回按列名组织的对象数组。一次最多 5000 行。\n\
-              */\n\
-             export function dbQuery(\n\
-               sql: string,\n\
-               params?: unknown[],\n\
-             ): Promise<Array<Record<string, unknown>>>;\n\
-             /**\n\
-              * 同一个事务里跑多条写语句；任一条失败整体回滚。\n\
-              */\n\
-             export function dbBatch(\n\
-               statements: Array<{{ sql: string; params?: unknown[] }}>,\n\
-             ): Promise<Array<{{ changes: number; lastInsertId: number }}>>;\n\
-             /**\n\
-              * 剪贴板里如果有**图片**，把它存成本机缩略文件并返回句柄；没有就是 null。\n\
-              * 返回的 path 可以直接交给 image() 画出来。\n\
-              */\n\
-             export function captureClipboardImage(): {{\n\
-               path: string;\n\
-               width: number;\n\
-               height: number;\n\
-               bytes: number;\n\
-             }} | null;\n\
-             /** 把 captureClipboardImage 存下的图放回剪贴板。 */\n\
-             export function putClipboardImage(path: string): boolean;\n\
-             /**\n\
-              * 取走后台线程捕获到的全部剪贴板变化（取一次就清空）。\n\
-              * 窗口不可见时主线程不跑定时器，靠这个接口才不会漏掉中间的复制。\n\
-              */\n\
-             export function drainClipboard(): Array<{{\n\
-               kind: string;\n\
-               body: string;\n\
-               width: number;\n\
-               height: number;\n\
-               atMs: number;\n\
-             }}>;\n\
-             /** 后台监视线程是否在跑（只有 Linux/Wayland 会起）。 */\n\
-             export function clipboardWatching(): boolean;\n",
-        ))
+        .declarations(format!("/** {title} 的宿主接口。 */\n{HOST_API_BODY}"))
         .async_function("ask", move |args| {
             let prompt = args.string(0)?.to_string();
             // 同步半边：只抓走要用的东西，不 await（主线程上不该等网络）
