@@ -569,6 +569,26 @@ enum Placement {
     Main,
 }
 
+/// 面板当前该渲染哪一页。
+///
+/// **`active` 优先。** 这里曾经写成"永远取第一个留在面板里的页"，
+/// 结果是点标签改了 `active` 却什么也不发生 —— 单开一个应用时
+/// `active` 恰好是 0，看起来正常，开第二个才暴露。
+///
+/// 唯一需要兜底的情况：`active` 指向的应用被挪到了主区域，那个标签
+/// 在标签栏里已经不显示了，再拿它渲染就和标签栏对不上。这时退到第一个
+/// 还留在面板里的页。
+fn resolve_active(tabs: &[PanelTab], active: usize) -> Option<usize> {
+    let in_panel = |t: &PanelTab| match t {
+        PanelTab::Extension(e) => e.placement == Placement::Panel,
+        _ => true,
+    };
+    match tabs.get(active) {
+        Some(t) if in_panel(t) => Some(active),
+        _ => tabs.iter().position(in_panel),
+    }
+}
+
 impl Placement {
     fn as_str(self) -> &'static str {
         match self {
@@ -6648,7 +6668,9 @@ impl ChatView {
         if rp.tabs.is_empty() {
             return div().into_any_element();
         }
-        let active = rp.active.min(rp.tabs.len() - 1);
+        // 标签栏高亮和内容区必须用同一个判断，否则会出现"显示的是 B、
+        // 高亮的却是 A"这种对不上的状态
+        let shown = resolve_active(&rp.tabs, rp.active);
 
         // ─── 标签栏 ───
         let mut tabbar = div()
@@ -6673,7 +6695,7 @@ impl ChatView {
                     continue;
                 }
             }
-            let is_active = i == active;
+            let is_active = shown == Some(i);
             let (dot, dot_bg) = match tab {
                 PanelTab::SubAgent(p) => match p.status.as_str() {
                     "执行中" => (palette().brand, palette().brand_soft),
@@ -6793,13 +6815,7 @@ impl ChatView {
         tabbar = tabbar.child(div().flex_1());
 
         // ─── 当前页内容 ───
-        // `active` 可能指向一个已挪到主区域的应用（标签栏里已经不显示它），
-        // 这时候退到第一个还留在面板里的页；一个都没有就整块面板不渲染。
-        let visible = rp.tabs.iter().position(|t| match t {
-            PanelTab::Extension(e) => e.placement == Placement::Panel,
-            _ => true,
-        });
-        let Some(active) = visible else {
+        let Some(active) = shown else {
             return div().into_any_element();
         };
         let body = match &rp.tabs[active] {
@@ -15623,5 +15639,85 @@ mod image_display {
         v.zoom = v.zoomed(1.18);
         v.zoom = v.zoomed(1.18);
         assert!((v.zoom - 1.18 * 1.18).abs() < 0.001);
+    }
+}
+
+#[cfg(test)]
+mod panel_active {
+    // 精确导入：`super::*` 会把 bin 顶上那堆通配导入全带进来，
+    // `#[test]` 的宏展开会递归到爆栈（同 tool_preview 的注释）
+    use super::{ExtensionPanel, PanelTab, Placement, resolve_active};
+
+    fn ext(id: &str, placement: Placement) -> PanelTab {
+        PanelTab::Extension(ExtensionPanel {
+            id: id.into(),
+            name: id.into(),
+            session: format!("ext-{id}"),
+            placement,
+            view: None,
+            error: None,
+            streaming: None,
+            status: String::new(),
+            net_request: None,
+            clip_request: false,
+            clip_read: false,
+            clip_write: false,
+        })
+    }
+
+    /// 回归：开了多个应用之后点标签没反应。
+    ///
+    /// 根因是渲染时直接取"第一个留在面板里的页"，把 `active` 完全忽略了。
+    /// 单开一个应用时 `active` 恰好是 0，看起来正常，所以才漏到了线上。
+    #[test]
+    fn clicking_a_tab_actually_switches() {
+        let tabs = vec![ext("a", Placement::Panel), ext("b", Placement::Panel)];
+        assert_eq!(resolve_active(&tabs, 0), Some(0));
+        assert_eq!(resolve_active(&tabs, 1), Some(1));
+    }
+
+    /// 三个的时候也不能只会显示第一个。
+    #[test]
+    fn any_tab_can_become_active() {
+        let tabs = vec![
+            ext("a", Placement::Panel),
+            ext("b", Placement::Panel),
+            ext("c", Placement::Panel),
+        ];
+        for i in 0..3 {
+            assert_eq!(
+                resolve_active(&tabs, i),
+                Some(i),
+                "第 {i} 个标签应该能被选中"
+            );
+        }
+    }
+
+    /// `active` 指向被挪到主区域的应用时，退回第一个还在面板里的。
+    /// 那个应用的标签已经从标签栏消失了，再拿它渲染就和标签栏对不上。
+    #[test]
+    fn active_pointing_at_main_falls_back() {
+        let tabs = vec![
+            ext("a", Placement::Main),
+            ext("b", Placement::Panel),
+            ext("c", Placement::Panel),
+        ];
+        assert_eq!(resolve_active(&tabs, 0), Some(1));
+        assert_eq!(resolve_active(&tabs, 2), Some(2));
+    }
+
+    /// 全都在主区域：面板没有可渲染的页。
+    #[test]
+    fn no_panel_tabs_means_nothing_to_render() {
+        let tabs = vec![ext("a", Placement::Main)];
+        assert_eq!(resolve_active(&tabs, 0), None);
+        assert_eq!(resolve_active(&[], 0), None);
+    }
+
+    /// `active` 越界（关标签后没及时校正）不该 panic，退到第一个可见页。
+    #[test]
+    fn out_of_range_active_does_not_panic() {
+        let tabs = vec![ext("a", Placement::Panel)];
+        assert_eq!(resolve_active(&tabs, 9), Some(0));
     }
 }
