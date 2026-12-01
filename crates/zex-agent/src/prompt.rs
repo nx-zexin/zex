@@ -93,7 +93,7 @@ pub fn system_prompt_with(cwd: &Path, automation: Option<&str>) -> String {
 fn scenario(automation: Option<&str>) -> String {
     match automation {
         None => {
-            "\n\n## 关于定时任务\n\n             用户可以把重复性的事交给「自动任务」：界面里 自动任务 → 新建，             说一句话就能建，还能勾选它被允许做什么。\n             遇到明显是「每天都要做一遍」的活，可以直接建议他建一个。\n             **但你不能自己创建定时任务** —— 那是用户的决定，也涉及权限授予。"
+            "\n\n## 关于定时任务\n\n             用户可以把重复性的事交给「定时任务」：界面里 定时任务 → 新建，             说一句话就能建，还能勾选它被允许做什么。\n             遇到明显是「每天都要做一遍」的活，可以直接建议他建一个。\n             **但你不能自己创建定时任务** —— 那是用户的决定，也涉及权限授予。"
                 .to_string()
         }
         Some(name) => format!(
@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn interactive_prompt_mentions_automation_but_forbids_self_creating() {
         let p = system_prompt(Path::new("/tmp"));
-        assert!(p.contains("自动任务"));
+        assert!(p.contains("定时任务"));
         assert!(p.contains("不能自己创建"), "要把能力的边界说清楚");
         // 交互场景不该出现无人值守的说法
         assert!(!p.contains("这次是自动执行"));

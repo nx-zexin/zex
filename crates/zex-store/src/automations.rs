@@ -328,7 +328,7 @@ impl Store {
                     a.created_at,
                 ],
             )
-            .map_err(|e| Error::Store(format!("建自动任务失败: {e}")))?;
+            .map_err(|e| Error::Store(format!("建定时任务失败: {e}")))?;
             Ok(())
         })
     }
@@ -339,10 +339,10 @@ impl Store {
             let sql = format!("SELECT {COLUMNS} FROM automations ORDER BY created_at, id");
             let mut stmt = c
                 .prepare(&sql)
-                .map_err(|e| Error::Store(format!("读自动任务失败: {e}")))?;
+                .map_err(|e| Error::Store(format!("读定时任务失败: {e}")))?;
             let rows = stmt
                 .query_map([], row_to_automation)
-                .map_err(|e| Error::Store(format!("读自动任务失败: {e}")))?;
+                .map_err(|e| Error::Store(format!("读定时任务失败: {e}")))?;
             Ok(rows.filter_map(|r| r.ok()).collect())
         })
     }
@@ -353,10 +353,10 @@ impl Store {
             let sql = format!("SELECT {COLUMNS} FROM automations WHERE id = ?1");
             let mut stmt = c
                 .prepare(&sql)
-                .map_err(|e| Error::Store(format!("读自动任务失败: {e}")))?;
+                .map_err(|e| Error::Store(format!("读定时任务失败: {e}")))?;
             let mut rows = stmt
                 .query_map(params![id], row_to_automation)
-                .map_err(|e| Error::Store(format!("读自动任务失败: {e}")))?;
+                .map_err(|e| Error::Store(format!("读定时任务失败: {e}")))?;
             Ok(rows.next().and_then(|r| r.ok()))
         })
     }
@@ -388,7 +388,7 @@ impl Store {
                     a.next_run_at,
                 ],
             )
-            .map_err(|e| Error::Store(format!("更新自动任务失败: {e}")))?;
+            .map_err(|e| Error::Store(format!("更新定时任务失败: {e}")))?;
             Ok(())
         })
     }
@@ -397,7 +397,7 @@ impl Store {
     pub fn delete_automation(&self, id: &str) -> Result<()> {
         self.with_conn(|c| {
             c.execute("DELETE FROM automations WHERE id = ?1", params![id])
-                .map_err(|e| Error::Store(format!("删除自动任务失败: {e}")))?;
+                .map_err(|e| Error::Store(format!("删除定时任务失败: {e}")))?;
             Ok(())
         })
     }
@@ -409,7 +409,7 @@ impl Store {
                 "UPDATE automations SET enabled = ?2 WHERE id = ?1",
                 params![id, enabled as i64],
             )
-            .map_err(|e| Error::Store(format!("切换自动任务失败: {e}")))?;
+            .map_err(|e| Error::Store(format!("切换定时任务失败: {e}")))?;
             Ok(())
         })
     }
@@ -469,7 +469,7 @@ impl Store {
                   WHERE id = ?1",
                 params![id, ran_at, status, next_run_at],
             )
-            .map_err(|e| Error::Store(format!("记录自动任务执行失败: {e}")))?;
+            .map_err(|e| Error::Store(format!("记录定时任务执行失败: {e}")))?;
             Ok(())
         })
     }

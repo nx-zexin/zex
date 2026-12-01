@@ -1224,7 +1224,7 @@ impl Agent {
                 &call.name,
                 &call.arguments,
                 "allowed",
-                "自动任务声明的范围内",
+                "定时任务声明的范围内",
             );
             ApprovedBy::Auto
         } else {

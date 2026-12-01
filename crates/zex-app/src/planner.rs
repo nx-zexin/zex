@@ -52,7 +52,7 @@ pub const TOOL_NAME: &str = "plan_automation";
 pub fn tool_spec() -> zex_core::tool::ToolSpec {
     zex_core::tool::ToolSpec {
         name: TOOL_NAME,
-        description: "把一个自动任务计划写成结构化形式。用户说什么就照实填，\
+        description: "把一个定时任务计划写成结构化形式。用户说什么就照实填，\
                       不要自己补充他没提到的操作。",
         input_schema: json!({
             "type": "object",
@@ -120,7 +120,7 @@ pub fn tool_spec() -> zex_core::tool::ToolSpec {
 /// 系统提示。
 pub fn system_prompt(cwd: &str, now: &str) -> String {
     format!(
-        "你在帮用户把一句话变成一个定时的自动任务。\n\
+        "你在帮用户把一句话变成一个定时的定时任务。\n\
          \n\
          现在的时间：{now}\n\
          用户当前的工作目录：{cwd}\n\

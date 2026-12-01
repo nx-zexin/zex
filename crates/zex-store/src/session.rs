@@ -118,7 +118,7 @@ impl Store {
                      WHERE id NOT IN (SELECT session_id FROM sub_agents)
                        -- 扩展面板的会话：它自己有一页界面，不必再占一行
                        AND id NOT LIKE 'ext-%'
-                       -- 自动任务的会话：它在「自动任务」页里按任务查看，
+                       -- 定时任务的会话：它在「定时任务」页里按任务查看，
                        -- 混进会话列表只会把用户真正在聊的那些挤下去
                        AND id NOT IN (
                            SELECT session_id FROM automations WHERE session_id IS NOT NULL
@@ -532,7 +532,7 @@ mod tests {
         assert!(visible.iter().any(|x| x.id == chat.id), "普通会话应该在");
         assert!(
             !visible.iter().any(|x| x.id == auto_sess.id),
-            "自动任务的会话不该出现在列表里"
+            "定时任务的会话不该出现在列表里"
         );
         // 但它仍然存在，只是不在侧栏
         assert!(s.get_session(&auto_sess.id).unwrap().is_some());

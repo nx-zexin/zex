@@ -69,7 +69,7 @@ pub(crate) async fn tick_once(store: &Store, cmd_tx: &mpsc::Sender<UiCommand>) -
     let due = match store.due_automations(now) {
         Ok(d) => d,
         Err(e) => {
-            tracing::warn!(error = %e, "读取到期自动任务失败");
+            tracing::warn!(error = %e, "读取到期定时任务失败");
             return 0;
         }
     };
@@ -85,7 +85,7 @@ pub(crate) async fn tick_once(store: &Store, cmd_tx: &mpsc::Sender<UiCommand>) -
         // 没有绑定会话的自动任务跑不了：内核按会话派发，没有会话就没有
         // history 也没有锁。正常路径下创建时就会建好会话，这里只是兜底
         let Some(session) = a.session_id.clone() else {
-            tracing::warn!(automation = %a.name, "自动任务没有绑定会话，跳过");
+            tracing::warn!(automation = %a.name, "定时任务没有绑定会话，跳过");
             advance(store, &a, now, "skipped");
             continue;
         };
@@ -108,7 +108,7 @@ pub(crate) async fn tick_once(store: &Store, cmd_tx: &mpsc::Sender<UiCommand>) -
         // 命令要在推进之前构造好：构造失败（理论上上面已经拦过）不该
         // 把时间推掉，否则这一次执行就凭空消失了
         let Some(cmd) = command_for(&a) else {
-            tracing::warn!(automation = %a.name, "自动任务没有绑定会话，跳过");
+            tracing::warn!(automation = %a.name, "定时任务没有绑定会话，跳过");
             advance(store, &a, now, "skipped");
             continue;
         };
@@ -117,11 +117,11 @@ pub(crate) async fn tick_once(store: &Store, cmd_tx: &mpsc::Sender<UiCommand>) -
         advance(store, &a, now, "dispatched");
 
         if cmd_tx.send(cmd).await.is_err() {
-            tracing::warn!("内核通道已关闭，自动任务派发失败");
+            tracing::warn!("内核通道已关闭，定时任务派发失败");
             return dispatched;
         }
         dispatched += 1;
-        tracing::info!(automation = %a.name, "已派发自动任务");
+        tracing::info!(automation = %a.name, "已派发定时任务");
     }
     dispatched
 }
@@ -178,7 +178,7 @@ fn advance(store: &Store, a: &Automation, now: i64, status: &str) {
         // 免得它每 30 秒被扫到一次空转
         .unwrap_or(now + 86_400);
     if let Err(e) = store.finish_automation(&a.id, status, now, next) {
-        tracing::warn!(error = %e, automation = %a.name, "推进自动任务时间失败");
+        tracing::warn!(error = %e, automation = %a.name, "推进定时任务时间失败");
     }
 }
 
@@ -267,7 +267,7 @@ mod tests {
     async fn skips_when_previous_run_is_still_going() {
         let store = Store::in_memory().expect("内存库");
         // tasks 表对 sessions 有外键，会话得先真的存在
-        let sess = store.create_session("自动任务", "m", ".").expect("建会话");
+        let sess = store.create_session("定时任务", "m", ".").expect("建会话");
         let sid = sess.id.as_str().to_string();
         let a = sample("重叠", Some(&sid), 0);
         store.create_automation(&a).expect("插入");

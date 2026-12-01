@@ -4752,7 +4752,7 @@ impl ChatView {
                                 .text_size(px(21.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette().text))
-                                .child("自动任务"),
+                                .child("定时任务"),
                         )
                         .child(div().text_sm().text_color(rgb(palette().text_muted)).child(
                             if self.automations.is_empty() {
@@ -4793,7 +4793,7 @@ impl ChatView {
                         div()
                             .text_sm()
                             .text_color(rgb(palette().text_muted))
-                            .child("还没有自动任务。"),
+                            .child("还没有定时任务。"),
                     )
                     .child(
                         div()
@@ -5163,9 +5163,9 @@ impl ChatView {
                                 .as_ref()
                                 .is_some_and(|d| !d.id.is_empty())
                             {
-                                "编辑自动任务"
+                                "编辑定时任务"
                             } else {
-                                "新建自动任务"
+                                "新建定时任务"
                             },
                         ),
                 )
@@ -5565,7 +5565,7 @@ impl ChatView {
                             .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                                 let _ = this.store.delete_automation(&id_for_delete);
                                 this.reload_automations(cx);
-                                this.status = "已删除自动任务".into();
+                                this.status = "已删除定时任务".into();
                             })),
                     ),
             )
@@ -5987,7 +5987,7 @@ impl ChatView {
     fn reload_automations(&mut self, cx: &mut Context<Self>) {
         match self.store.list_automations() {
             Ok(list) => self.automations = list,
-            Err(e) => self.status = format!("读取自动任务失败：{e}"),
+            Err(e) => self.status = format!("读取定时任务失败：{e}"),
         }
         // 列表变了，右侧可能还挂着一个已经删掉的任务；顺带把它的消息重读一遍，
         // 这样刚跑完一次回来就能看到新的过程。
@@ -6254,7 +6254,7 @@ impl ChatView {
 
         if let Some(id) = editing_id {
             let Some(mut a) = self.automations.iter().find(|x| x.id == id).cloned() else {
-                self.status = "这个自动任务已经不在了".into();
+                self.status = "这个定时任务已经不在了".into();
                 cx.notify();
                 return;
             };
@@ -6286,7 +6286,7 @@ impl ChatView {
 
             return match self.store.update_automation(&a) {
                 Ok(()) => {
-                    self.status = "自动任务已更新".into();
+                    self.status = "定时任务已更新".into();
                     self.automation_draft = None;
                     self.auto_suggested = zex_core::scope::AutoScope::default();
                     self.auto_scope = zex_core::scope::AutoScope::default();
@@ -6348,7 +6348,7 @@ impl ChatView {
 
         match self.store.create_automation(&a) {
             Ok(()) => {
-                self.status = "自动任务已创建".into();
+                self.status = "定时任务已创建".into();
                 self.automation_draft = None;
                 self.auto_suggested = zex_core::scope::AutoScope::default();
                 self.auto_scope = zex_core::scope::AutoScope::default();
@@ -11945,7 +11945,7 @@ impl ChatView {
                                 .text_size(px(14.0))
                                 .text_color(rgb(palette().text_dim)),
                         )
-                        .child("自动任务")
+                        .child("定时任务")
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, _window, cx| {
