@@ -202,8 +202,14 @@ mod tests {
         assert!(!out.is_error);
         let meta = out.meta.unwrap();
         assert_eq!(meta["caption"], "构建产物截图");
-        // 本地路径必须是绝对路径：界面侧没法用相对路径
-        assert!(meta["source"].as_str().unwrap().starts_with('/'));
+        // 本地路径必须是绝对路径：界面侧没法用相对路径。
+        // 判据要用 `Path::is_absolute`，不能写死 `/` 开头 ——
+        // Windows 上是 `C:\...`，写死 `/` 会让这条断言在那边恒假
+        let src = meta["source"].as_str().unwrap();
+        assert!(
+            std::path::Path::new(src).is_absolute(),
+            "source 应是绝对路径，实际 {src}"
+        );
     }
 
     #[test]
