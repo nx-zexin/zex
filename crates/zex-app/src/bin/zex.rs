@@ -6206,7 +6206,7 @@ impl ChatView {
         self.ensure_image(&key, cx);
         // 毛玻璃底图：一次完整的 解码 → 缩放 → 模糊 → 编码，比读原图贵得多，
         // 所以只在真要用（配了 blur 且模糊铺到侧栏）时才做
-        if spec.blur > 0.0 && spec.scope.covers_sidebar() {
+        if spec.blur > 0.0 && (spec.scope.covers_sidebar() || spec.scope.covers_panel()) {
             let blur_key = format!("{key}#blur");
             self.ensure_image_variant(&blur_key, &key, spec.blur, cx);
         }
@@ -6912,17 +6912,27 @@ impl ChatView {
                 }),
             );
 
+        // 面板透背景时底色要转透明，否则不透明的一层会把毛玻璃图盖死
+        let panel_transparent = theme::background().is_some_and(|b| b.scope.covers_panel());
+
         div()
             .w(px(self.subagent_panel_width))
             .flex_none()
             .h_full()
             .flex()
             .flex_row()
+            // 毛玻璃层是绝对定位的，得有个定位参照
+            .relative()
             // 和主对话区同色：靠左边框划界就够了，
             // 再叠一层底色反而显得是两个不相干的窗口
-            .bg(rgb(palette().bg_main))
+            .bg(if panel_transparent {
+                rgb(palette().bg_main).alpha(0.0)
+            } else {
+                rgb(palette().bg_main)
+            })
             .border_l_1()
             .border_color(rgb(palette().border))
+            .children(self.render_panel_glass())
             .child(handle)
             .child(
                 div()
@@ -12098,8 +12108,28 @@ impl ChatView {
     /// 之间的色差 —— 两边是同一张图的两段，但缩放比例不同（侧栏 240px 宽
     /// 对整窗），边界处本来会有明显跳变。
     fn render_sidebar_glass(&self) -> Option<AnyElement> {
+        if !theme::background().is_some_and(|b| b.scope.covers_sidebar()) {
+            return None;
+        }
+        self.render_glass(palette().bg_sidebar)
+    }
+
+    /// 右侧面板的毛玻璃层。`scope` 不是 `all` 时保持实色 ——
+    /// 面板上跑的是别人写的应用界面，底下透一张照片会让它显得飘。
+    fn render_panel_glass(&self) -> Option<AnyElement> {
+        if !theme::background().is_some_and(|b| b.scope.covers_panel()) {
+            return None;
+        }
+        self.render_glass(palette().bg_main)
+    }
+
+    /// 毛玻璃层本体：预先模糊的底图 + 一层雾面。
+    ///
+    /// 侧栏和右侧面板共用同一张模糊图（缓存键一样），区别只在雾面颜色 ——
+    /// 各自压自己的容器底色，才不会出现"侧栏那层灰"糊到面板上。
+    fn render_glass(&self, fog: u32) -> Option<AnyElement> {
         let spec = theme::background()?;
-        if spec.blur <= 0.0 || !spec.scope.covers_sidebar() {
+        if spec.blur <= 0.0 {
             return None;
         }
         let key = format!("{}#blur", spec.image.to_string_lossy());
@@ -12125,7 +12155,7 @@ impl ChatView {
                         .absolute()
                         .inset_0()
                         .size_full()
-                        .bg(rgb(palette().bg_sidebar).alpha(GLASS_FOG)),
+                        .bg(rgb(fog).alpha(GLASS_FOG)),
                 )
                 .into_any_element(),
         )

@@ -53,6 +53,9 @@ pub enum BgScope {
     Main,
     /// 主区域 + 左侧栏。侧栏的底色改由背景图接替。
     Sidebar,
+    /// 主区域 + 左侧栏 + 右侧面板。侧栏和面板都可以再模糊
+    /// （见 [`BackgroundSpec::blur`]）。
+    All,
 }
 
 impl BgScope {
@@ -61,6 +64,7 @@ impl BgScope {
         match raw.trim().to_ascii_lowercase().as_str() {
             "main" => Some(Self::Main),
             "sidebar" => Some(Self::Sidebar),
+            "all" => Some(Self::All),
             _ => None,
         }
     }
@@ -70,12 +74,21 @@ impl BgScope {
         match self {
             Self::Main => "main",
             Self::Sidebar => "sidebar",
+            Self::All => "all",
         }
     }
 
     /// 背景层是否要挂在侧栏和主区域的共同容器上。
     pub fn covers_sidebar(self) -> bool {
-        matches!(self, Self::Sidebar)
+        matches!(self, Self::Sidebar | Self::All)
+    }
+
+    /// 右侧面板是否也要透出背景（并且可以被模糊）。
+    ///
+    /// 面板是「应用和工具的地盘」，默认保持实色：它上面跑的是别人写的
+    /// 界面，底下透一张照片会让那些界面显得飘。
+    pub fn covers_panel(self) -> bool {
+        matches!(self, Self::All)
     }
 }
 
@@ -601,7 +614,7 @@ fn resolve_background(
             Some(v) => v,
             None => {
                 problems.push(format!(
-                    "`{label}.background.scope` 的值 `{s}` 不认识（只有 main / sidebar），已用 main"
+                    "`{label}.background.scope` 的值 `{s}` 不认识（只有 main / sidebar / all），已用 main"
                 ));
                 BgScope::Main
             }
@@ -1116,11 +1129,28 @@ mod tests {
 
     #[test]
     fn bg_scope_round_trips() {
-        for s in [BgScope::Main, BgScope::Sidebar] {
+        for s in [BgScope::Main, BgScope::Sidebar, BgScope::All] {
             assert_eq!(BgScope::parse(s.as_str()), Some(s));
         }
-        assert_eq!(BgScope::parse("  SIDEBAR "), Some(BgScope::Sidebar));
+        assert_eq!(BgScope::parse("  ALL "), Some(BgScope::All));
         assert_eq!(BgScope::parse("full"), None, "没实现的范围不能假装认");
+    }
+
+    /// 覆盖范围是三层关系：`all` 含侧栏和面板，`sidebar` 只含侧栏。
+    /// 写反了会出现"选了 all 但面板还是实色"这种查不出原因的怪事。
+    #[test]
+    fn scope_coverage_rules() {
+        assert!(!BgScope::Main.covers_sidebar());
+        assert!(!BgScope::Main.covers_panel());
+
+        assert!(BgScope::Sidebar.covers_sidebar());
+        assert!(
+            !BgScope::Sidebar.covers_panel(),
+            "侧栏档不该顺带把面板也透了"
+        );
+
+        assert!(BgScope::All.covers_sidebar());
+        assert!(BgScope::All.covers_panel());
     }
 
     /// 没配背景时界面是纯色，`background()` 给 `None` 而不是某种空结构。
