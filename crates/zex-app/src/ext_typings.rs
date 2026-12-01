@@ -48,7 +48,16 @@ fn build_declarations() -> String {
          */\n\
          declare module \"zex.my-app\" {\n",
     );
-    text.push_str(zex_extension::host::HOST_API_BODY);
+    // 声明在模块体内，按惯例缩进两格；不缩进也能用，但读起来像散装的
+    for line in zex_extension::host::HOST_API_BODY.lines() {
+        if line.is_empty() {
+            text.push('\n');
+        } else {
+            text.push_str("  ");
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
     text.push_str("}\n");
     text
 }
