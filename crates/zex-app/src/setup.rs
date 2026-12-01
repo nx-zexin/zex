@@ -25,8 +25,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::*;
 
 use crate::config::{
-    ProviderPreset, ResolvedConfig, SetupReason, config_from_preset, load, presets, save_api_key,
-    save_file_config,
+    ProviderPreset, ResolvedConfig, SetupReason, load, presets, save_api_key, save_file_config,
 };
 use crate::theme::palette;
 
@@ -117,8 +116,6 @@ impl SetupView {
     /// 保存并把控制权交给主界面。
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let preset = self.current();
-        let cfg = config_from_preset(preset);
-
         if let Some(var) = preset.api_key_env {
             let key = self.key_input.read(cx).value().trim().to_string();
             if key.is_empty() {
@@ -133,7 +130,15 @@ impl SetupView {
             }
         }
 
-        if let Err(e) = save_file_config(&cfg) {
+        // 合并而不是覆盖：用户可能已经配了好几组 provider，
+        // 只是缺 default_model（那样的配置能解析，会被走到这里）。
+        // 整份覆盖等于把人家攒的设置删了。
+        // 解析不出来的情况（文件损坏）已经被 `startup_state` 备份走了，
+        // 这里读到的就是空的，合并等同于新建。
+        let existing = crate::config::read_file_config().unwrap_or_default();
+        let file = crate::config::merge_preset(existing, preset);
+
+        if let Err(e) = save_file_config(&file) {
             self.error = Some(format!("保存配置失败：{e}"));
             cx.notify();
             return;

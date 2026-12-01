@@ -656,6 +656,21 @@ pub fn config_from_preset(p: &ProviderPreset) -> FileConfig {
     }
 }
 
+/// 把一份预置档案并进现有配置。
+///
+/// 向导保存时用这个，而不是整份覆盖：用户可能已经配了好几组 provider，
+/// 只是缺 `default_model` —— 那种配置能被解析，会走到"需要配置"这条路上。
+/// 覆盖等于把人家攒下的设置删了。
+///
+/// 同名的 provider 以预置档案为准（用户刚在向导里选的，意图更新）。
+pub fn merge_preset(existing: FileConfig, p: &ProviderPreset) -> FileConfig {
+    let mut out = existing;
+    let add = config_from_preset(p);
+    out.providers.extend(add.providers);
+    out.default_model = add.default_model;
+    out
+}
+
 /// 启动时为什么需要配置。
 ///
 /// 分开记是因为处理方式不同：「没有文件」可以直接引导，
@@ -1178,6 +1193,71 @@ mod tests {
     fn env_file_missing_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(load_env_file_from(&dir.path().join(".env")), 0);
+    }
+
+    #[test]
+    fn merge_preset_keeps_other_providers() {
+        // 用户已经有 anthropic 和 openai，只是没设 default_model。
+        // 向导选 deepseek 之后，前面两个必须还在。
+        let mut existing = FileConfig::default();
+        existing.providers.insert(
+            "anthropic".into(),
+            ProviderEntry {
+                kind: "anthropic".into(),
+                base_url: "https://api.anthropic.com".into(),
+                ..ProviderEntry::default()
+            },
+        );
+        existing.providers.insert(
+            "openai".into(),
+            ProviderEntry {
+                kind: "openai-compat".into(),
+                base_url: "https://api.openai.com".into(),
+                ..ProviderEntry::default()
+            },
+        );
+        assert!(existing.default_model.is_none());
+
+        let preset = presets().iter().find(|p| p.name == "deepseek").unwrap();
+        let merged = merge_preset(existing, preset);
+
+        assert_eq!(merged.providers.len(), 3);
+        assert!(merged.providers.contains_key("anthropic"));
+        assert!(merged.providers.contains_key("openai"));
+        assert!(merged.providers.contains_key("deepseek"));
+        assert_eq!(
+            merged.default_model.as_deref(),
+            Some("deepseek/deepseek-flash")
+        );
+    }
+
+    #[test]
+    fn merge_preset_overrides_same_name() {
+        // 同名时以这次选的为准：用户刚在向导里点过它
+        let mut existing = FileConfig::default();
+        existing.providers.insert(
+            "deepseek".into(),
+            ProviderEntry {
+                kind: "openai-compat".into(),
+                base_url: "https://old.example.com".into(),
+                ..ProviderEntry::default()
+            },
+        );
+        let preset = presets().iter().find(|p| p.name == "deepseek").unwrap();
+        let merged = merge_preset(existing, preset);
+        assert_eq!(
+            merged.providers["deepseek"].base_url, preset.base_url,
+            "同名 provider 应该被这次选择覆盖"
+        );
+    }
+
+    #[test]
+    fn merge_preset_from_empty_equals_fresh() {
+        let preset = &presets()[0];
+        let merged = merge_preset(FileConfig::default(), preset);
+        let fresh = config_from_preset(preset);
+        assert_eq!(merged.providers.len(), fresh.providers.len());
+        assert_eq!(merged.default_model, fresh.default_model);
     }
 
     #[test]
