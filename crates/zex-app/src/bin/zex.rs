@@ -6724,21 +6724,27 @@ impl ChatView {
             let chip: AnyElement = if let PanelTab::Extension(e) = tab {
                 let ext_id = e.id.clone();
                 let weak = weak.clone();
-                chip.context_menu(move |menu, _w, _cx| {
-                    let ext_id = ext_id.clone();
-                    let weak = weak.clone();
-                    menu.item(
-                        PopupMenuItem::new("在主区域打开").on_click(move |_, _w, cx| {
-                            if let Some(this) = weak.upgrade() {
+                // 必须先给稳定 id：`context_menu` 在元素没有 id 时拿
+                // **调用点的源码行号**当 ElementId，而这段在循环里 ——
+                // 所有标签会共用一个 id，菜单状态互相覆盖，右键就没反应了。
+                chip.id(ElementId::Name(format!("ext-chip-{}", e.id).into()))
+                    .context_menu(move |menu, _w, _cx| {
+                        let ext_id = ext_id.clone();
+                        let weak = weak.clone();
+                        menu.item(
+                            PopupMenuItem::new("在主区域打开").on_click(move |_, _w, cx| {
+                                let Some(this) = weak.upgrade() else {
+                                    tracing::warn!("切到主区域失败：对话视图已释放");
+                                    return;
+                                };
                                 let id = ext_id.clone();
                                 this.update(cx, |this, cx| {
                                     this.set_placement(&id, Placement::Main, cx);
                                 });
-                            }
-                        }),
-                    )
-                })
-                .into_any_element()
+                            }),
+                        )
+                    })
+                    .into_any_element()
             } else {
                 chip.into_any_element()
             };
@@ -7555,6 +7561,13 @@ impl ChatView {
     /// `ExtensionPanel` 里，不重建、不重挂、不重跑脚本。这是这个功能
     /// 能做到"切换是瞬时的"的原因。
     fn set_placement(&mut self, id: &str, placement: Placement, cx: &mut Context<Self>) {
+        // 主区域只在对话视图下承载应用（见 render_main_area 的条件）。
+        // 用户刚看过工作台/定时任务时 mode 不是 Chat，光改 placement
+        // 界面不会有任何变化 —— 看起来就像"点了没反应"。
+        if placement == Placement::Main {
+            self.mode = ViewMode::Chat;
+        }
+
         // 主区域只能有一个：别的应用先收回面板
         if placement == Placement::Main {
             if let Some(rp) = &mut self.right_panel {
