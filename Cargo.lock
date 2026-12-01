@@ -10797,7 +10797,7 @@ dependencies = [
 
 [[package]]
 name = "zex-agent"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -10814,7 +10814,7 @@ dependencies = [
 
 [[package]]
 name = "zex-app"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -10849,7 +10849,7 @@ dependencies = [
 
 [[package]]
 name = "zex-browser"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "futures",
  "reqwest",
@@ -10863,7 +10863,7 @@ dependencies = [
 
 [[package]]
 name = "zex-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "schemars",
@@ -10876,11 +10876,11 @@ dependencies = [
 
 [[package]]
 name = "zex-evolve"
-version = "0.1.2"
+version = "0.1.3"
 
 [[package]]
 name = "zex-extension"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "futures",
  "gpui-kit",
@@ -10898,7 +10898,7 @@ dependencies = [
 
 [[package]]
 name = "zex-im"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "futures",
  "prost",
@@ -10914,11 +10914,11 @@ dependencies = [
 
 [[package]]
 name = "zex-knowledge"
-version = "0.1.2"
+version = "0.1.3"
 
 [[package]]
 name = "zex-llm"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "futures",
  "reqwest",
@@ -10931,7 +10931,7 @@ dependencies = [
 
 [[package]]
 name = "zex-mcp"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "schemars",
@@ -10944,11 +10944,11 @@ dependencies = [
 
 [[package]]
 name = "zex-platform"
-version = "0.1.2"
+version = "0.1.3"
 
 [[package]]
 name = "zex-policy"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -10959,11 +10959,11 @@ dependencies = [
 
 [[package]]
 name = "zex-schedule"
-version = "0.1.2"
+version = "0.1.3"
 
 [[package]]
 name = "zex-skill"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "schemars",
@@ -10976,7 +10976,7 @@ dependencies = [
 
 [[package]]
 name = "zex-store"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -10989,7 +10989,7 @@ dependencies = [
 
 [[package]]
 name = "zex-tools"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "arboard",
  "async-trait",
@@ -11009,7 +11009,7 @@ dependencies = [
 
 [[package]]
 name = "zex-voice"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "cpal",
  "tracing",
