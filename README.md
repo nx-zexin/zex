@@ -155,7 +155,25 @@ Zex 的定位不止于一个数字助理。在对话能力之外，它提供一�
 
 ## 安装与运行
 
-配置模型提供方：
+构建并运行：
+
+```bash
+cargo build --workspace
+cargo run -p zex-app --bin zex                          # 图形界面
+cargo run -p zex-app --bin zex-cli -- "查看当前目录的项目结构"   # 命令行
+```
+
+首次启动若未找到配置，图形界面会进入配置向导：选择服务商、填写 API Key，保存后直接进入主界面，
+无需重启。向导提供四份预置档案——DeepSeek、Anthropic、OpenAI 与本地模型——协议类型、接口地址
+与密钥变量名均已填好，用户只需决定用哪家、填哪把密钥。选择本地模型时不需要密钥，但需先在本机
+拉取对应模型。
+
+密钥写入 `~/.zex/.env`（权限 600），配置文件中只保存变量名。程序启动时读取该文件并注入环境
+变量，因此向导完成后立即生效。
+
+### 手动配置
+
+无界面环境（CI、容器、纯命令行）可以直接写配置，效果与向导一致：
 
 ```bash
 mkdir -p ~/.zex
@@ -171,15 +189,8 @@ JSON
 echo 'ANTHROPIC_API_KEY=sk-...' > ~/.zex/.env && chmod 600 ~/.zex/.env
 ```
 
-将 `base_url` 指向 Ollama、vLLM 等兼容端点，即可使用本地模型。
-
-构建并运行：
-
-```bash
-cargo build --workspace
-cargo run -p zex-app --bin zex                          # 图形界面
-cargo run -p zex-app --bin zex-cli -- "查看当前目录的项目结构"   # 命令行
-```
+将 `base_url` 指向 Ollama、vLLM 等兼容端点，即可使用本地模型。地址带不带 `/v1` 均可，
+程序会在缺少版本段时自动补上。
 
 两个二进制共享同一内核。CLI 提供两个附加开关：`--plan` 为只读模式，所有改变状态的操作被拒绝；
 `--ephemeral` 使用内存数据库，不写入 `~/.zex/zex.db`。审批在终端进行，`y` 批准、`n` 拒绝、
