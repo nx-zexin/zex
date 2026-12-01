@@ -3,6 +3,10 @@ name: CI
 on:
   push:
     branches: [master, main]
+    # tag 也要触发：`package-windows` 的条件是「打 tag 就出包」，
+    # 但过去这里只列了 branches —— push 一个 tag 根本不会启动 workflow，
+    # 于是那个条件永远为假，发布包一次也没产出过。
+    tags: ['v*']
   pull_request:
   # 手动触发：想立刻验证一次出包链路时用（package-windows 只在 tag / 手动时跑）
   workflow_dispatch:
