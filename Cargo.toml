@@ -133,7 +133,7 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # ─── UI ───
-gpui-kit = { version = "0.9", features = ["syntect", "assets"] }
+gpui-kit = { version = "0.11", features = ["syntect", "assets"] }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

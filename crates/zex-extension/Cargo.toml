@@ -32,8 +32,9 @@ tokio = { workspace = true, optional = true }
 gpui-kit = { workspace = true, optional = true }
 # 钉死版本：gpui-shell 自述 M0，脚本 API "预计会变"。
 # 用 = 而不是 ^，让升级成为一次显式动作，而不是某天 cargo update 顺手带来的。
-gpui-shell = { version = "=0.9.1", default-features = false, features = [
+gpui-shell = { version = "=0.11.0", default-features = false, features = [
     "quickjs",
+    "gpui-fast",
 ], optional = true }
 
 # 上游明说：不优化这两个包，debug 版脚本渲染慢 3 倍。

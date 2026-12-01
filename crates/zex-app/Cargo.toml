@@ -33,7 +33,7 @@ zex-voice.workspace = true
 gpui-kit.workspace = true
 # 只有一件事要用它：启动时把脚本 API 的 `.d.ts` 生成到技能目录里
 # （见 src/ext_typings.rs）。版本跟着 zex-extension 钉死，免得两处不一致。
-gpui-shell = { version = "=0.9.1", default-features = false, features = ["quickjs"] }
+gpui-shell = { version = "=0.11.0", default-features = false, features = ["quickjs", "gpui-fast"] }
 tokio.workspace = true
 chrono.workspace = true
 tracing.workspace = true

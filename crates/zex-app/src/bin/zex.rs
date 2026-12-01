@@ -247,12 +247,9 @@ struct WheelCapture<E> {
     handler: WheelHandler,
 }
 
-impl<E: Element> IntoElement for WheelCapture<E> {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
+// `IntoElement` 不在这里写：gpui 有 `impl<T: Element> IntoElement for T`
+// 的 blanket 实现，`WheelCapture<E: Element>` 已经自动获得它。
+// 早期版本手写过一份，升级到 gpui-kit 0.11 后与之冲突（E0119）。
 
 impl<E: Element> Element for WheelCapture<E> {
     type RequestLayoutState = E::RequestLayoutState;
@@ -6912,9 +6909,6 @@ impl ChatView {
                 }),
             );
 
-        // 面板透背景时底色要转透明，否则不透明的一层会把毛玻璃图盖死
-        let panel_transparent = theme::background().is_some_and(|b| b.scope.covers_panel());
-
         div()
             .w(px(self.subagent_panel_width))
             .flex_none()
@@ -6923,13 +6917,11 @@ impl ChatView {
             .flex_row()
             // 毛玻璃层是绝对定位的，得有个定位参照
             .relative()
-            // 和主对话区同色：靠左边框划界就够了，
-            // 再叠一层底色反而显得是两个不相干的窗口
-            .bg(if panel_transparent {
-                rgb(palette().bg_main).alpha(0.0)
-            } else {
-                rgb(palette().bg_main)
-            })
+            // 面板底色一律透明：靠左边框划界就够了。
+            // 窗口本身是 Transparent（见 WindowOptions），这一层要是铺了
+            // 不透明色，底下什么都透不出来 —— 之前那种"发黑"就是这么来的。
+            // 只有面板里的内容（标签栏、应用自己画的方块）才带底色。
+            .bg(rgb(palette().bg_main).alpha(0.0))
             .border_l_1()
             .border_color(rgb(palette().border))
             .children(self.render_panel_glass())
@@ -13698,6 +13690,12 @@ impl Render for ChatView {
         let mut root = div()
             .size_full()
             .relative()
+            // 兜底底色。窗口本身是 Transparent（见 WindowOptions），
+            // 下面那些半透明的层（面板、侧栏）透到这里必须有个明确的颜色
+            // 接住 —— 否则会一路透到窗口，看到的是桌面。
+            // 只在 `scope` 没覆盖到的区域起作用：主区域和侧栏各自画背景图，
+            // 它们盖在上面。
+            .bg(rgb(palette().bg_main))
             // 拖文件进来：图片进上下文，其它按路径引用
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.add_attachments(paths.paths(), cx);
