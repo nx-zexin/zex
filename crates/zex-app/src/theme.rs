@@ -56,6 +56,11 @@ pub enum BgScope {
     /// 主区域 + 左侧栏 + 右侧面板。侧栏和面板都可以再模糊
     /// （见 [`BackgroundSpec::blur`]）。
     All,
+    /// 整个窗口：在 `All` 的基础上把标题栏也铺上，做出无边框的沉浸感。
+    ///
+    /// 标题栏本身有底色（和侧栏同色），所以这一档要把它转成透明，
+    /// 否则图会在标题栏下沿被切开。
+    Window,
 }
 
 impl BgScope {
@@ -65,6 +70,7 @@ impl BgScope {
             "main" => Some(Self::Main),
             "sidebar" => Some(Self::Sidebar),
             "all" => Some(Self::All),
+            "window" => Some(Self::Window),
             _ => None,
         }
     }
@@ -75,12 +81,13 @@ impl BgScope {
             Self::Main => "main",
             Self::Sidebar => "sidebar",
             Self::All => "all",
+            Self::Window => "window",
         }
     }
 
     /// 背景层是否要挂在侧栏和主区域的共同容器上。
     pub fn covers_sidebar(self) -> bool {
-        matches!(self, Self::Sidebar | Self::All)
+        matches!(self, Self::Sidebar | Self::All | Self::Window)
     }
 
     /// 右侧面板是否也要透出背景（并且可以被模糊）。
@@ -88,7 +95,12 @@ impl BgScope {
     /// 面板是「应用和工具的地盘」，默认保持实色：它上面跑的是别人写的
     /// 界面，底下透一张照片会让那些界面显得飘。
     pub fn covers_panel(self) -> bool {
-        matches!(self, Self::All)
+        matches!(self, Self::All | Self::Window)
+    }
+
+    /// 背景图是否要铺到标题栏（即挂在最外层、盖住整个窗口）。
+    pub fn covers_titlebar(self) -> bool {
+        matches!(self, Self::Window)
     }
 }
 
@@ -614,7 +626,7 @@ fn resolve_background(
             Some(v) => v,
             None => {
                 problems.push(format!(
-                    "`{label}.background.scope` 的值 `{s}` 不认识（只有 main / sidebar / all），已用 main"
+                    "`{label}.background.scope` 的值 `{s}` 不认识（只有 main / sidebar / all / window），已用 main"
                 ));
                 BgScope::Main
             }
@@ -1125,6 +1137,21 @@ mod tests {
         assert_eq!(resolved.background(false).unwrap().scope, BgScope::Main);
         assert_eq!(resolved.problems.len(), 1);
         assert!(resolved.problems[0].contains("scope"));
+    }
+
+    /// 四档是递进关系：window 覆盖得最多，main 最少。
+    /// 写反了会出现"选了 window 但标题栏还是实色"这种查不出原因的问题。
+    #[test]
+    fn window_scope_covers_everything() {
+        let w = BgScope::Window;
+        assert!(w.covers_titlebar(), "window 必须覆盖标题栏");
+        assert!(w.covers_sidebar());
+        assert!(w.covers_panel());
+
+        // 其余三档都不碰标题栏
+        for s in [BgScope::Main, BgScope::Sidebar, BgScope::All] {
+            assert!(!s.covers_titlebar(), "{s:?} 不该铺到标题栏");
+        }
     }
 
     #[test]

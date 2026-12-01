@@ -8141,13 +8141,20 @@ impl ChatView {
     fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let maxed = window.is_maximized();
 
+        // 背景铺满整窗时标题栏要透明，否则图会在标题栏下沿被切开
+        let titlebar_transparent = theme::background().is_some_and(|b| b.scope.covers_titlebar());
+
         let mut bar = div()
             .flex()
             .items_center()
             .flex_none()
             .h(px(38.0))
             .w_full()
-            .bg(rgb(palette().bg_sidebar))
+            .bg(if titlebar_transparent {
+                rgb(palette().bg_sidebar).alpha(0.0)
+            } else {
+                rgb(palette().bg_sidebar)
+            })
             .border_b_1()
             .border_color(rgb(palette().border))
             // 整条都是拖动区：双击最大化，单击跟手拖走
@@ -13574,6 +13581,9 @@ impl Render for ChatView {
         // 挂在 `root` 上会让背景跑到标题栏下面去 —— root 是竖排（标题栏 + 内容）
         let bg_scope = theme::background().map(|b| b.scope);
         let bg_in_body = bg_scope.is_some_and(|s| s.covers_sidebar());
+        // 铺满整窗（含标题栏）时，这一层要挂到 `root` 上 —— 挂在 body 上
+        // 就只能在标题栏下面打转，图会在标题栏下沿断掉
+        let bg_in_window = bg_scope.is_some_and(|s| s.covers_titlebar());
         let mut theme_bg = self.render_theme_bg();
 
         // ─── 消息流 ───
@@ -13690,12 +13700,6 @@ impl Render for ChatView {
         let mut root = div()
             .size_full()
             .relative()
-            // 兜底底色。窗口本身是 Transparent（见 WindowOptions），
-            // 下面那些半透明的层（面板、侧栏）透到这里必须有个明确的颜色
-            // 接住 —— 否则会一路透到窗口，看到的是桌面。
-            // 只在 `scope` 没覆盖到的区域起作用：主区域和侧栏各自画背景图，
-            // 它们盖在上面。
-            .bg(rgb(palette().bg_main))
             // 拖文件进来：图片进上下文，其它按路径引用
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.add_attachments(paths.paths(), cx);
@@ -13786,78 +13790,87 @@ impl Render for ChatView {
             .flex()
             .flex_col()
             .bg(rgb(palette().bg_main))
-            .text_color(rgb(palette().text))
-            .child(self.render_titlebar(window, cx))
-            .child({
-                let mut main = div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    // 背景图是绝对定位的，得有个定位参照
-                    .relative();
-                // 背景层挂在 `body` 上时，这里不能再铺底色 —— 不透明的
-                // 一层会把背景图整个盖住
-                if !bg_in_body {
-                    // 兜底底色：没配背景图、或图还没加载完时看到的就是它
-                    main = main.bg(rgb(palette().bg_main));
-                    // 插在最前面 = 画在最底层，消息流和输入框都压在它上面
-                    if let Some(bg) = theme_bg.take() {
-                        main = main.child(bg);
-                    }
+            .text_color(rgb(palette().text));
+
+        // 铺满整窗时，背景图插在标题栏**之前** —— 子元素的绘制顺序就是
+        // 插入顺序，放在后面会盖住所有内容
+        if bg_in_window {
+            if let Some(bg) = theme_bg.take() {
+                root = root.child(bg);
+            }
+        }
+        root = root.child(self.render_titlebar(window, cx)).child({
+            let mut main = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .flex()
+                .flex_col()
+                // 背景图是绝对定位的，得有个定位参照
+                .relative();
+            // 背景层挂在 `body` 上时，这里不能再铺底色 —— 不透明的
+            // 一层会把背景图整个盖住
+            if !bg_in_body {
+                // 兜底底色：没配背景图、或图还没加载完时看到的就是它
+                main = main.bg(rgb(palette().bg_main));
+                // 插在最前面 = 画在最底层，消息流和输入框都压在它上面
+                if let Some(bg) = theme_bg.take() {
+                    main = main.child(bg);
                 }
-                if let Some(tab) = self.settings {
-                    // 设置页盖住主区：它是个"离开对话"的动作，
-                    // 和消息流并排没意义
-                    main = main.child(self.render_settings(tab, cx));
+            }
+            if let Some(tab) = self.settings {
+                // 设置页盖住主区：它是个"离开对话"的动作，
+                // 和消息流并排没意义
+                main = main.child(self.render_settings(tab, cx));
+            } else {
+                // 放到主区域的应用只在对话上下文里占位：
+                // 用户点「工作台」是要看工作台，不该被应用挡住
+                let main_app = if self.mode == ViewMode::Chat {
+                    self.main_app()
                 } else {
-                    // 放到主区域的应用只在对话上下文里占位：
-                    // 用户点「工作台」是要看工作台，不该被应用挡住
-                    let main_app = if self.mode == ViewMode::Chat {
-                        self.main_app()
-                    } else {
-                        None
-                    };
-                    if let Some(app) = main_app {
-                        main = main.child(self.render_main_app(app, cx));
-                    } else {
-                        main = main.child(match self.mode {
-                            ViewMode::Dashboard => self.render_dashboard(window, cx),
-                            ViewMode::Automations => self.render_automations(cx),
-                            ViewMode::Chat => {
-                                // 团队入口已经收进编辑器，底部不再挂卡片：
-                                // 它挡在消息流和输入框之间，长对话时很碍事
-                                feed_row.into_any_element()
-                            }
-                        });
-                    }
-                    // 工作台模式下不需要输入框：还没决定要干什么。
-                    // 主区域被应用占着时同理 —— 输入框在应用下面露一条，
-                    // 点了也发不出去（对话区不在视野里）
-                    if self.mode == ViewMode::Chat && self.main_app().is_none() {
-                        // 套一层横向居中：`main` 是竖向 flex，直接放一个
-                        // 带 max_w 的子元素会被拉成整宽再被裁掉，
-                        // 和上面 `feed_row` 的居中方式对不齐
-                        main = main.child(div().w_full().flex().justify_center().child(bottom));
-                    }
+                    None
+                };
+                if let Some(app) = main_app {
+                    main = main.child(self.render_main_app(app, cx));
+                } else {
+                    main = main.child(match self.mode {
+                        ViewMode::Dashboard => self.render_dashboard(window, cx),
+                        ViewMode::Automations => self.render_automations(cx),
+                        ViewMode::Chat => {
+                            // 团队入口已经收进编辑器，底部不再挂卡片：
+                            // 它挡在消息流和输入框之间，长对话时很碍事
+                            feed_row.into_any_element()
+                        }
+                    });
                 }
-                let mut body = div().flex_1().min_h(px(0.0)).flex().relative();
-                if bg_in_body {
-                    // 侧栏和主区域共用同一张图：各画一遍会在边界处错位
-                    body = body.bg(rgb(palette().bg_main));
-                    if let Some(bg) = theme_bg.take() {
-                        body = body.child(bg);
-                    }
+                // 工作台模式下不需要输入框：还没决定要干什么。
+                // 主区域被应用占着时同理 —— 输入框在应用下面露一条，
+                // 点了也发不出去（对话区不在视野里）
+                if self.mode == ViewMode::Chat && self.main_app().is_none() {
+                    // 套一层横向居中：`main` 是竖向 flex，直接放一个
+                    // 带 max_w 的子元素会被拉成整宽再被裁掉，
+                    // 和上面 `feed_row` 的居中方式对不齐
+                    main = main.child(div().w_full().flex().justify_center().child(bottom));
                 }
-                let mut body = body.child(self.render_sidebar(cx)).child(main);
-                // 面板是横排里的第三列。挂在 root 上会跑到标题栏下面去 ——
-                // root 现在是竖排（标题栏 + 内容），面板会被当成第二行
-                if self.right_panel.is_some() {
-                    body = body.child(self.render_right_panel(cx));
+            }
+            let mut body = div().flex_1().min_h(px(0.0)).flex().relative();
+            // window 模式下背景图在 root 上，这里必须保持透明 ——
+            // 铺一层底色就把上面那张图整个盖住了
+            if bg_in_body && !bg_in_window {
+                // 侧栏和主区域共用同一张图：各画一遍会在边界处错位
+                body = body.bg(rgb(palette().bg_main));
+                if let Some(bg) = theme_bg.take() {
+                    body = body.child(bg);
                 }
-                body.into_any_element()
-            });
+            }
+            let mut body = body.child(self.render_sidebar(cx)).child(main);
+            // 面板是横排里的第三列。挂在 root 上会跑到标题栏下面去 ——
+            // root 现在是竖排（标题栏 + 内容），面板会被当成第二行
+            if self.right_panel.is_some() {
+                body = body.child(self.render_right_panel(cx));
+            }
+            body.into_any_element()
+        });
 
         // 关窗确认：压在整界面之上，挡住所有交互
         if self.confirm_close {
