@@ -25,6 +25,7 @@ pub mod scheduler;
 pub mod setup;
 /// 界面配色。所有颜色从 `Palette` 取，渲染代码不写字面量。
 pub mod theme;
+pub mod theme_tools;
 /// 自绘标题栏的窗口动作（拖动 / 最大化还原）。Windows 上绕过 gpui 的两个缺陷。
 pub mod window_ops;
 
@@ -105,10 +106,18 @@ pub fn skills_dir() -> PathBuf {
 /// 编译进二进制而不是放资源目录：技能是「怎么用这个程序」的说明书，
 /// 它必须和程序版本一致。跟着安装包走，就不会出现"程序升级了、
 /// 说明书还是旧的"那种情况。
-const BUNDLED_SKILLS: &[(&str, &str)] = &[(
-    "write-extension",
-    include_str!("../../../skills/write-extension/skill.md"),
-)];
+const BUNDLED_SKILLS: &[(&str, &str)] = &[
+    (
+        "write-extension",
+        include_str!("../../../skills/write-extension/skill.md"),
+    ),
+    // 主题设计：配色规则没法靠"看代码"推出来（对比度、明暗层级方向、
+    // 背景图与文字可读性的耦合），必须写成说明书
+    (
+        "design-theme",
+        include_str!("../../../skills/design-theme/skill.md"),
+    ),
+];
 
 /// 示例应用放在哪。
 ///
@@ -479,6 +488,9 @@ pub fn build_agent_resuming_with(
     if !skills.all().is_empty() {
         tools.push(Arc::new(zex_skill::LoadSkill::new(skills.clone())));
     }
+    // 主题自检：纯计算（读 JSON + 算对比度），不需要窗口，
+    // 所以 CLI 路径也挂 —— 无界面环境照样能验一份配色
+    tools.push(Arc::new(theme_tools::ThemeCheck));
     // MCP 工具排在最后：它们风险等级统一是 Impactful，
     // 排在后面能让审批界面上先看到"自己要干什么"
     tools.extend(extra_tools);
@@ -557,6 +569,7 @@ pub fn attach_team_tools(
 
     let registry = Arc::new(AgentRegistry::new());
     let mut tools = zex_tools::default_tools();
+    tools.push(Arc::new(theme_tools::ThemeCheck));
     tools.push(Arc::new(SpawnAgent {
         registry: registry.clone(),
     }));

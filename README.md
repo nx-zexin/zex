@@ -146,7 +146,7 @@ Zex 的定位不止于一个数字助理。在对话能力之外，它提供一�
 - 每轮可选择运行模式（变更前确认、自动编辑、计划模式、完全访问）与思考强度，亦可为单个
   会话指定模型
 - 工具集：`fs_read`、`fs_write`、`shell`、`web_fetch`、`load_skill`、五个子智能体工具、
-  `control_panel`，以及四个应用管理工具
+  `control_panel`、四个应用管理工具，以及主题自检 `theme_check`
 - MCP 支持：以 stdio 启动子进程，其声明的工具自动注册
 - 浏览器控制：基于 CDP 的页面导航、元素操作、页面截图（含整页长截图）
 - 外部消息渠道：飞书长连接接入，会话与群双向绑定，PC 端与移动端消息互通
@@ -307,6 +307,7 @@ cargo test --workspace
 - [docs/THEMES.md](docs/THEMES.md)：主题文件格式
 - [docs/IM.md](docs/IM.md)：外部消息渠道的接入与配置
 - [skills/write-extension/](skills/write-extension/)：应用开发说明，编译进二进制，按需加载
+- [skills/design-theme/](skills/design-theme/)：主题设计说明（配色规则、背景图与可读性），同上
 
 ## License
 
