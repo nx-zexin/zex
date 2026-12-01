@@ -1069,11 +1069,6 @@ struct ChatView {
     /// 缓存而不是每帧重读：一张图解码一次就够，重复解码会让滚动掉帧；
     /// 而且远程图片重下一次就是白花流量。
     shown_images: std::collections::HashMap<String, ShownImage>,
-    /// 主题背景图的缓存戳：路径 + 半径 + 文件指纹。
-    ///
-    /// 它同时是"要不要重算"的判据和缓存键的一部分。算它要 stat 一次文件，
-    /// 所以只在 `sync_theme_bg` 里更新；渲染时直接读这个字符串，不碰磁盘。
-    theme_bg_stamp: String,
     /// 正在全屏查看的图片。`None` 表示没有弹窗。
     image_viewer: Option<ImageViewer>,
     /// 上次扫图片时的「会话:条数」。避免每帧都遍历整个消息流。
@@ -1606,7 +1601,6 @@ impl ChatView {
             automation_draft: None,
             automation_selected: None,
             automation_msgs: Vec::new(),
-            theme_bg_stamp: String::new(),
             shown_images: std::collections::HashMap::new(),
             image_viewer: None,
             image_scan_key: String::new(),
@@ -6202,45 +6196,16 @@ impl ChatView {
     /// 用户消息里恰好贴了同一张图时能共用一次解码。`ensure_image` 自带
     /// "已在表里就跳过"，所以每帧调用是便宜的，加载中/失败也不会反复重试。
     fn sync_theme_bg(&mut self, cx: &mut Context<Self>) {
-        // 主题没配背景图：把上一次的戳清掉，换回内置主题时不该留着旧图
         let Some(spec) = theme::background() else {
-            if !self.theme_bg_stamp.is_empty() {
-                self.theme_bg_stamp.clear();
-                self.shown_images
-                    .retain(|k, _| !k.starts_with(THEME_BG_PREFIX));
-                cx.notify();
-            }
             return;
         };
-
-        // 文件指纹：内容一变（换图、重新导出）就该重算，不能只认路径。
-        // 用户改完一张图存盘，路径不变但内容变了 —— 只按路径缓存的话，
-        // 界面上永远是旧图，只能重启。
-        let stamp = background_stamp(&spec);
-        if stamp != self.theme_bg_stamp {
-            // 旧的那批缓存全部作废。只清主题背景相关的键：
-            // 消息里的图片跟主题无关，重解码一遍纯属浪费
-            self.shown_images
-                .retain(|k, _| !k.starts_with(THEME_BG_PREFIX));
-            // 重算要几百毫秒（解码 + 模糊 + 编码）。没有这行日志的话，
-            // 用户改完配置只会觉得"界面顿了一下"，不知道是在生效
-            tracing::info!("背景图变了，重新计算（{stamp}）");
-            self.theme_bg_stamp = stamp;
-            cx.notify();
-        }
-
-        let path = spec.image.to_string_lossy().to_string();
-        self.ensure_image_variant(&theme_bg_key(&self.theme_bg_stamp, false), &path, 0.0, cx);
-
+        let key = spec.image.to_string_lossy().to_string();
+        self.ensure_image(&key, cx);
         // 毛玻璃底图：一次完整的 解码 → 缩放 → 模糊 → 编码，比读原图贵得多，
-        // 所以只在真要用（配了 blur 且模糊铺到侧栏/面板）时才做
+        // 所以只在真要用（配了 blur 且模糊铺到侧栏）时才做
         if spec.blur > 0.0 && (spec.scope.covers_sidebar() || spec.scope.covers_panel()) {
-            self.ensure_image_variant(
-                &theme_bg_key(&self.theme_bg_stamp, true),
-                &path,
-                spec.blur,
-                cx,
-            );
+            let blur_key = format!("{key}#blur");
+            self.ensure_image_variant(&blur_key, &key, spec.blur, cx);
         }
     }
 
@@ -6248,7 +6213,7 @@ impl ChatView {
     /// 界面退回纯色 —— 一张图缺失不该让整个背景空掉。
     fn render_theme_bg(&self) -> Option<AnyElement> {
         let spec = theme::background()?;
-        let key = theme_bg_key(&self.theme_bg_stamp, false);
+        let key = spec.image.to_string_lossy().to_string();
         let img = match self.shown_images.get(&key) {
             Some(ShownImage::Ready(img)) => img.clone(),
             _ => return None,
@@ -12166,7 +12131,7 @@ impl ChatView {
         if spec.blur <= 0.0 {
             return None;
         }
-        let key = theme_bg_key(&self.theme_bg_stamp, true);
+        let key = format!("{}#blur", spec.image.to_string_lossy());
         let img = match self.shown_images.get(&key) {
             Some(ShownImage::Ready(img)) => img.clone(),
             // 还在算 / 算失败：退回半透明的普通侧栏，不阻塞渲染
@@ -13927,37 +13892,6 @@ impl Render for ChatView {
 /// 0.55 是"图还看得出是图、但已经明显磨砂"的位置：再低就只剩一张糊照片，
 /// 再高就和纯色侧栏没区别了。
 const GLASS_FOG: f32 = 0.55;
-
-/// 主题背景图在图片缓存里的键前缀。
-///
-/// 用前缀而不是另开一张表：`load_image_bytes` 那条链路已经处理好了线程、
-/// 编码、失败状态，为背景图复制一份不值当。前缀让它能被单独清掉。
-const THEME_BG_PREFIX: &str = "#theme-bg:";
-
-/// 背景图的缓存戳：路径 + 模糊半径 + 文件指纹。
-///
-/// 文件指纹必须进去。用户换一张同名图片、或者重新导出一张，路径不变但
-/// 内容变了 —— 只按路径做键的话，界面上永远是旧图，只能重启。
-fn background_stamp(spec: &theme::BackgroundSpec) -> String {
-    let meta = std::fs::metadata(&spec.image).ok();
-    let mtime = meta
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-    format!("{}|{:.0}|{mtime}|{len}", spec.image.display(), spec.blur)
-}
-
-/// 由缓存戳拼出图片缓存键。
-fn theme_bg_key(stamp: &str, blurred: bool) -> String {
-    if blurred {
-        format!("{THEME_BG_PREFIX}{stamp}#blur")
-    } else {
-        format!("{THEME_BG_PREFIX}{stamp}")
-    }
-}
 
 /// 斜杠命令表。菜单渲染和键盘导航都用它。
 const SLASH_COMMANDS: &[(&str, &str)] = &[
@@ -15870,85 +15804,6 @@ mod image_display {
         v.zoom = v.zoomed(1.18);
         v.zoom = v.zoomed(1.18);
         assert!((v.zoom - 1.18 * 1.18).abs() < 0.001);
-    }
-}
-
-#[cfg(test)]
-mod theme_bg_keys {
-    // 精确导入：`super::*` 会让 `#[test]` 的宏展开递归爆栈
-    use super::{THEME_BG_PREFIX, background_stamp, theme_bg_key};
-    use std::path::PathBuf;
-    use zex_app::theme::{BackgroundSpec, BgFit, BgScope};
-
-    fn spec(image: PathBuf, blur: f32) -> BackgroundSpec {
-        BackgroundSpec {
-            image,
-            opacity: 0.5,
-            fit: BgFit::Cover,
-            scope: BgScope::Window,
-            blur,
-        }
-    }
-
-    /// 回归：改了 blur 就得重算，否则界面上永远是第一次算出来的图，
-    /// 只能重启。这是"调参数不用重启"的关键。
-    #[test]
-    fn changing_blur_changes_the_stamp() {
-        let dir = std::env::temp_dir().join(format!("zex-stamp-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let img = dir.join("bg.png");
-        std::fs::write(&img, b"x").unwrap();
-
-        let a = background_stamp(&spec(img.clone(), 18.0));
-        let b = background_stamp(&spec(img.clone(), 24.0));
-        assert_ne!(a, b, "半径不同必须得到不同的戳");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 换图（路径不变、内容变了）也要重算。
-    #[test]
-    fn changing_file_content_changes_the_stamp() {
-        let dir = std::env::temp_dir().join(format!("zex-stamp2-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let img = dir.join("bg.png");
-        std::fs::write(&img, b"small").unwrap();
-        let before = background_stamp(&spec(img.clone(), 10.0));
-
-        // 写大一点，长度变了指纹就该变
-        std::fs::write(&img, b"much bigger content here").unwrap();
-        let after = background_stamp(&spec(img.clone(), 10.0));
-
-        assert_ne!(before, after, "文件内容变了，戳必须跟着变");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 什么都没变时戳要稳定 —— 否则每帧都清缓存重算，等于没有缓存。
-    #[test]
-    fn stamp_is_stable_when_nothing_changes() {
-        let dir = std::env::temp_dir().join(format!("zex-stamp3-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let img = dir.join("bg.png");
-        std::fs::write(&img, b"stable").unwrap();
-
-        let a = background_stamp(&spec(img.clone(), 12.0));
-        let b = background_stamp(&spec(img.clone(), 12.0));
-        assert_eq!(a, b);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 清晰版和模糊版必须落在不同的键上，否则先加载哪个就一直是哪个。
-    #[test]
-    fn clear_and_blurred_keys_differ() {
-        let stamp = "some-stamp";
-        let clear = theme_bg_key(stamp, false);
-        let blurred = theme_bg_key(stamp, true);
-        assert_ne!(clear, blurred);
-        // 两个都要带前缀：换主题时靠前缀一次性清掉
-        assert!(clear.starts_with(THEME_BG_PREFIX));
-        assert!(blurred.starts_with(THEME_BG_PREFIX));
     }
 }
 
