@@ -13980,13 +13980,34 @@ fn main() {
         }
     }
 
-    let cfg = match zex_app::load() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("配置错误: {e}");
-            std::process::exit(1);
-        }
-    };
+    // 密钥从 `~/.zex/.env` 读进环境变量。必须在 `startup_state` 之前：
+    // 向导写进去的密钥要靠这一步才会生效，否则用户填完仍然连不上。
+    zex_app::config::load_env_file();
+
+    // 配置不齐不再直接退出 —— GUI 进程在 Windows 上没有控制台，
+    // 那行 `eprintln!` 谁也看不到，用户看到的是双击后什么都没发生。
+    // 现在分派给向导：能就地配好，配完直接进主界面，不必重启。
+    let startup = zex_app::config::startup_state();
+
+    gpui_kit::application()
+        .with_assets(ZexAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            match startup {
+                zex_app::config::Startup::Ready(cfg) => launch(*cfg, cx),
+                zex_app::config::Startup::NeedsSetup(reason) => {
+                    tracing::warn!(target: "zex::setup", "首次运行需要配置: {}", reason.summary());
+                    zex_app::setup::open_window(reason, cx, Box::new(launch));
+                }
+            }
+        });
+}
+
+/// 用一份可用的配置把主界面跑起来。
+///
+/// 单独成函数是为了能被向导调用第二次：用户在向导里填完并保存后，
+/// 不需要重启进程，直接在这里构造内核、开主窗口。
+fn launch(cfg: zex_app::config::ResolvedConfig, cx: &mut gpui::App) {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
     // MCP 工具必须在 agent 构造前连好：工具集是构造时定下的，
@@ -14022,311 +14043,304 @@ fn main() {
     let handles = zex_app::spawn_core(agent, cfg.all_providers.clone(), cfg.provider_name.clone());
     let cmd_tx = handles.cmd_tx.clone();
     let mut event_rx = handles.event_rx;
+    // 先按配置把主题状态装好：之后窗口建出来按系统外观定明暗时，
+    // 才知道用户要的是哪一套、明暗跟着谁走
+    let prefs = zex_app::read_file_config().unwrap_or_default().theme;
+    for problem in zex_app::theme::init(prefs) {
+        tracing::warn!(target: "zex::theme", "{problem}");
+    }
 
-    gpui_kit::application()
-        .with_assets(ZexAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            // 先按配置把主题状态装好：之后窗口建出来按系统外观定明暗时，
-            // 才知道用户要的是哪一套、明暗跟着谁走
-            let prefs = zex_app::read_file_config().unwrap_or_default().theme;
-            for problem in zex_app::theme::init(prefs) {
-                tracing::warn!(target: "zex::theme", "{problem}");
-            }
+    // 组件库主题先按浅色装上，真正的明暗在窗口建出来之后
+    // 按系统外观定（见 open_window 里的 apply_appearance）：
+    // 这里拿不到窗口，也就拿不到系统外观
+    gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Light, None, cx);
+    apply_platform_font(cx);
 
-            // 组件库主题先按浅色装上，真正的明暗在窗口建出来之后
-            // 按系统外观定（见 open_window 里的 apply_appearance）：
-            // 这里拿不到窗口，也就拿不到系统外观
-            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Light, None, cx);
-            apply_platform_font(cx);
+    let options = WindowOptions {
+        // X11 从 `icon` 读窗口图标；Wayland 不看它，改由 compositor
+        // 按 `app_id` 去 .desktop 里找 `Icon=zex`（见 assets/linux）。
+        // 两条路都铺好，任务栏在两个会话类型下才都有图标。
+        icon: window_icon(),
+        app_id: Some("zex".into()),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(80.0), px(60.0)),
+            size(px(1280.0), px(820.0)),
+        ))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Zex".into()),
+            // 系统标题栏让位给自绘的那一条：
+            // macOS/Windows 靠 appears_transparent，Linux 靠 window_decorations
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.0), px(12.0))),
+        }),
+        window_decorations: Some(WindowDecorations::Client),
+        ..Default::default()
+    };
+    let (handle, view) = match gpui_kit::open_window(options, cx, |window, cx| {
+        // niri/sway 这类平铺器会忽略 WindowOptions 里的初始尺寸，
+        // 这里再显式要一次；被忽略也无害（浮动窗口自行决定）。
+        window.resize(size(px(1280.0), px(820.0)));
 
-            let options = WindowOptions {
-                // X11 从 `icon` 读窗口图标；Wayland 不看它，改由 compositor
-                // 按 `app_id` 去 .desktop 里找 `Icon=zex`（见 assets/linux）。
-                // 两条路都铺好，任务栏在两个会话类型下才都有图标。
-                icon: window_icon(),
-                app_id: Some("zex".into()),
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(80.0), px(60.0)),
-                    size(px(1280.0), px(820.0)),
-                ))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Zex".into()),
-                    // 系统标题栏让位给自绘的那一条：
-                    // macOS/Windows 靠 appears_transparent，Linux 靠 window_decorations
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(14.0), px(12.0))),
-                }),
-                window_decorations: Some(WindowDecorations::Client),
-                ..Default::default()
-            };
-            let (handle, view) = match gpui_kit::open_window(options, cx, |window, cx| {
-                // niri/sway 这类平铺器会忽略 WindowOptions 里的初始尺寸，
-                // 这里再显式要一次；被忽略也无害（浮动窗口自行决定）。
-                window.resize(size(px(1280.0), px(820.0)));
+        // Esc 中断当前任务。用户等长任务时手在键盘上，
+        // 去够鼠标点 ■ 那一下很别扭。
+        cx.bind_keys([
+            KeyBinding::new("escape", InterruptTask, Some("Zex")),
+            KeyBinding::new("ctrl-r", HistorySearch, Some("Zex")),
+        ]);
 
-                // Esc 中断当前任务。用户等长任务时手在键盘上，
-                // 去够鼠标点 ■ 那一下很别扭。
-                cx.bind_keys([
-                    KeyBinding::new("escape", InterruptTask, Some("Zex")),
-                    KeyBinding::new("ctrl-r", HistorySearch, Some("Zex")),
-                ]);
+        let tx = cmd_tx.clone();
+        let broker = broker.clone();
+        let sessions = sessions.clone();
+        let active = active_session.clone();
+        let cwd = cwd_str.clone();
+        let model = model.clone();
+        let history = history.clone();
+        let tasks = tasks.clone();
+        let store_for_view = store.clone();
+        let view = cx.new(|cx| {
+            ChatView::new(
+                tx,
+                broker,
+                sessions,
+                active,
+                cwd,
+                model,
+                models_by_provider,
+                provider_name.clone(),
+                history,
+                tasks,
+                store_for_view,
+                window,
+                cx,
+            )
+        });
 
-                let tx = cmd_tx.clone();
-                let broker = broker.clone();
-                let sessions = sessions.clone();
-                let active = active_session.clone();
-                let cwd = cwd_str.clone();
-                let model = model.clone();
-                let history = history.clone();
-                let tasks = tasks.clone();
-                let store_for_view = store.clone();
-                let view = cx.new(|cx| {
-                    ChatView::new(
-                        tx,
-                        broker,
-                        sessions,
-                        active,
-                        cwd,
-                        model,
-                        models_by_provider,
-                        provider_name.clone(),
-                        history,
-                        tasks,
-                        store_for_view,
-                        window,
-                        cx,
-                    )
+        // 跟随系统明暗：系统切了主题，界面立刻跟着变。
+        // 先按当前外观定一次，再挂监听 —— 否则启动瞬间会是
+        // 浅色（`Palette` 的默认值），闪一下才变深
+        apply_appearance(window.appearance(), cx);
+        // 配置里已经配好的 IM 渠道，启动就接上
+        view.update(cx, |this, cx| this.boot_im(window, cx));
+        {
+            let weak = view.downgrade();
+            // detach：订阅活到窗口本身销毁为止。不 detach 的话
+            // 返回值一 drop 就退订了，回调永远不会被调用
+            window
+                .observe_window_appearance(move |window, cx| {
+                    apply_appearance(window.appearance(), cx);
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+        }
+
+        // 关窗拦截：还有任务在跑就停下来问一句，而不是直接掐掉。
+        // 不做托盘 —— Linux 的托盘在 Wayland 下不可靠，而且用户
+        // 需要的是"明确知道我在后台跑着"，不是一个看不见的图标。
+        {
+            let weak = view.downgrade();
+            let store = store.clone();
+            window.on_window_should_close(cx, move |_window, cx| {
+                let busy = store.has_running_work().unwrap_or(false);
+                if !busy {
+                    return true;
+                }
+                let _ = weak.update(cx, |this, cx| {
+                    this.confirm_close = true;
+                    cx.notify();
                 });
+                // 先不关：等用户在确认层里做决定
+                false
+            });
+        }
 
-                // 跟随系统明暗：系统切了主题，界面立刻跟着变。
-                // 先按当前外观定一次，再挂监听 —— 否则启动瞬间会是
-                // 浅色（`Palette` 的默认值），闪一下才变深
-                apply_appearance(window.appearance(), cx);
-                // 配置里已经配好的 IM 渠道，启动就接上
-                view.update(cx, |this, cx| this.boot_im(window, cx));
-                {
-                    let weak = view.downgrade();
-                    // detach：订阅活到窗口本身销毁为止。不 detach 的话
-                    // 返回值一 drop 就退订了，回调永远不会被调用
-                    window
-                        .observe_window_appearance(move |window, cx| {
-                            apply_appearance(window.appearance(), cx);
-                            let _ = weak.update(cx, |_, cx| cx.notify());
-                        })
-                        .detach();
-                }
-
-                // 关窗拦截：还有任务在跑就停下来问一句，而不是直接掐掉。
-                // 不做托盘 —— Linux 的托盘在 Wayland 下不可靠，而且用户
-                // 需要的是"明确知道我在后台跑着"，不是一个看不见的图标。
-                {
-                    let weak = view.downgrade();
-                    let store = store.clone();
-                    window.on_window_should_close(cx, move |_window, cx| {
-                        let busy = store.has_running_work().unwrap_or(false);
-                        if !busy {
-                            return true;
-                        }
-                        let _ = weak.update(cx, |this, cx| {
-                            this.confirm_close = true;
-                            cx.notify();
-                        });
-                        // 先不关：等用户在确认层里做决定
-                        false
+        // 测试钩子：ZEX_AUTO_VOICE=<秒数> 自动录一段并转写。
+        // Wayland 下既没法模拟点击、也没法对着麦克风说话，
+        // 这是唯一能自动跑通录音→ASR 全链路的方式。
+        if let Ok(secs) = std::env::var("ZEX_AUTO_VOICE") {
+            if let Ok(secs) = secs.parse::<u64>() {
+                let weak = view.downgrade();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(2))
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        this.toggle_recording(cx);
+                        eprintln!("[voice] 开始录音 {secs}s");
                     });
-                }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(secs))
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        eprintln!("[voice] 停止录音");
+                        this.toggle_recording(cx);
+                    });
+                })
+                .detach();
+            }
+        }
 
-                // 测试钩子：ZEX_AUTO_VOICE=<秒数> 自动录一段并转写。
-                // Wayland 下既没法模拟点击、也没法对着麦克风说话，
-                // 这是唯一能自动跑通录音→ASR 全链路的方式。
-                if let Ok(secs) = std::env::var("ZEX_AUTO_VOICE") {
-                    if let Ok(secs) = secs.parse::<u64>() {
-                        let weak = view.downgrade();
-                        cx.spawn(async move |cx| {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_secs(2))
-                                .await;
-                            let _ = weak.update(cx, |this, cx| {
-                                this.toggle_recording(cx);
-                                eprintln!("[voice] 开始录音 {secs}s");
-                            });
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_secs(secs))
-                                .await;
-                            let _ = weak.update(cx, |this, cx| {
-                                eprintln!("[voice] 停止录音");
-                                this.toggle_recording(cx);
-                            });
-                        })
-                        .detach();
-                    }
-                }
-
-                // 测试钩子：ZEX_AUTO_PANEL=1 时，等团队出现后自动打开
-                // 第一个子智能体的右侧面板 —— Wayland 下没法模拟点击。
-                if std::env::var("ZEX_AUTO_PANEL").is_ok() {
-                    let weak = view.downgrade();
-                    cx.spawn(async move |cx| {
-                        for _ in 0..40 {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_secs(2))
-                                .await;
-                            let done = weak
-                                .update(cx, |this, cx| {
-                                    if let Some(a) = this.team.first().cloned() {
-                                        this.open_subagent_panel(&a.id, cx);
-                                        return true;
-                                    }
-                                    // team 只在有事件推过来时才有内容；
-                                    // 冷启动查看历史时退一步查库，别干等
-                                    let id = this
-                                        .store
-                                        .list_sub_agents()
-                                        .ok()
-                                        .and_then(|l| l.first().map(|r| r.id.clone()));
-                                    match id {
-                                        Some(id) => {
-                                            this.open_subagent_panel(&id, cx);
-                                            true
-                                        }
-                                        None => false,
-                                    }
-                                })
-                                .unwrap_or(true);
-                            if done {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
-                }
-
-                // 测试钩子：ZEX_AUTO_FILE=<路径> 时自动在右侧面板开一个文件页，
-                // 用于无人值守验证文件预览的渲染。
-                if let Ok(path) = std::env::var("ZEX_AUTO_FILE") {
-                    let weak = view.downgrade();
-                    cx.spawn(async move |cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(900))
-                            .await;
-                        let _ = weak.update(cx, |this, cx| {
-                            // 分号分隔可以一次开多个，用来验证标签栏
-                            for p in path.split(';').filter(|p| !p.is_empty()) {
-                                this.open_file_tab(p, cx);
-                            }
-                        });
-                    })
-                    .detach();
-                }
-
-                // 测试钩子：ZEX_AUTO_SWITCH=<mode>:<毫秒> —— 延迟切一次运行模式，
-                // 走的是下拉菜单**同一条**路径（含"把挂着的审批按新模式结掉"）。
-                //
-                // 为什么需要它：这个 bug 的形态是"任务跑一半时切模式不生效"，
-                // 而 Wayland 下没法注入鼠标去点下拉。不给一个确定性入口，
-                // 这条路径就只能靠人肉点，回归了也发现不了。
-                if let Ok(spec) = std::env::var("ZEX_AUTO_SWITCH") {
-                    let (mode_txt, delay) = match spec.split_once(':') {
-                        Some((m, d)) => (m.to_string(), d.parse::<u64>().unwrap_or(8000)),
-                        None => (spec.clone(), 8000),
-                    };
-                    let mode = match mode_txt.as_str() {
-                        "auto_edit" => zex_core::RunMode::AutoEdit,
-                        "plan" => zex_core::RunMode::Plan,
-                        "full_access" => zex_core::RunMode::FullAccess,
-                        _ => zex_core::RunMode::Confirm,
-                    };
-                    let weak = view.downgrade();
-                    cx.spawn(async move |cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(delay))
-                            .await;
-                        let _ = weak.update(cx, |this, cx| {
-                            this.run_mode = mode;
-                            let sid = zex_core::SessionId::from(this.active_session.clone());
-                            let _ = this.store.set_session_mode(&sid, mode);
-                            this.push_mode_to_kernel(mode, cx);
-                            cx.notify();
-                            eprintln!("ZEX_AUTO_SWITCH 已切到 {}", mode.label());
-                        });
-                    })
-                    .detach();
-                }
-
-                // 测试钩子：ZEX_AUTO_VIEW=chat 启动后进对话视图。
-                //
-                // 自动任务那条路不走 `submit()`，所以视图会停在「工作台」——
-                // 想截「任务完成」那句话就必须能进对话视图，否则永远截到
-                // 工作台的待办列表，看起来像是提示没生效。
-                if std::env::var("ZEX_AUTO_VIEW").as_deref() == Ok("chat") {
-                    let weak = view.downgrade();
-                    cx.spawn(async move |cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(700))
-                            .await;
-                        let _ = weak.update(cx, |this, cx| {
-                            this.mode = ViewMode::Chat;
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                }
-
-                // 测试钩子：设了 ZEX_AUTO_PROMPT 就自动提交一条任务。
-                // 只用于无人值守地跑通 GUI 全链路（Wayland 下没法模拟输入）。
-                if let Ok(prompt) = std::env::var("ZEX_AUTO_PROMPT") {
-                    if !prompt.trim().is_empty() {
-                        let tx = view.read_with(cx, |v, _| v.cmd_tx.clone());
-                        let session = view.read_with(cx, |v, _| v.active_session.clone());
-                        {
-                            // 同步投递即可：内核那边是独立线程
-                            let mode =
-                                std::env::var("ZEX_AUTO_MODE")
-                                    .ok()
-                                    .map(|m| match m.as_str() {
-                                        "auto_edit" => zex_core::RunMode::AutoEdit,
-                                        "plan" => zex_core::RunMode::Plan,
-                                        "full_access" => zex_core::RunMode::FullAccess,
-                                        _ => zex_core::RunMode::Confirm,
-                                    });
-                            let _ = tx.try_send(UiCommand::UserPrompt {
-                                session: zex_core::SessionId::from(session),
-                                text: prompt,
-                                attachments: vec![],
-                                model: None,
-                                mode,
-                                thinking: None,
-                                scope: None,
-                                automation: None,
-                            });
-                        }
-                    }
-                }
-
-                view
-            }) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("无法创建窗口: {e}");
-                    return;
-                }
-            };
-            let _ = handle;
-
+        // 测试钩子：ZEX_AUTO_PANEL=1 时，等团队出现后自动打开
+        // 第一个子智能体的右侧面板 —— Wayland 下没法模拟点击。
+        if std::env::var("ZEX_AUTO_PANEL").is_ok() {
             let weak = view.downgrade();
             cx.spawn(async move |cx| {
-                while let Some(ev) = event_rx.recv().await {
-                    let alive = weak
-                        .update_in(cx, |this, window, cx| this.handle_event(ev, window, cx))
-                        .is_ok();
-                    if !alive {
+                for _ in 0..40 {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(2))
+                        .await;
+                    let done = weak
+                        .update(cx, |this, cx| {
+                            if let Some(a) = this.team.first().cloned() {
+                                this.open_subagent_panel(&a.id, cx);
+                                return true;
+                            }
+                            // team 只在有事件推过来时才有内容；
+                            // 冷启动查看历史时退一步查库，别干等
+                            let id = this
+                                .store
+                                .list_sub_agents()
+                                .ok()
+                                .and_then(|l| l.first().map(|r| r.id.clone()));
+                            match id {
+                                Some(id) => {
+                                    this.open_subagent_panel(&id, cx);
+                                    true
+                                }
+                                None => false,
+                            }
+                        })
+                        .unwrap_or(true);
+                    if done {
                         break;
                     }
                 }
             })
             .detach();
-        });
+        }
+
+        // 测试钩子：ZEX_AUTO_FILE=<路径> 时自动在右侧面板开一个文件页，
+        // 用于无人值守验证文件预览的渲染。
+        if let Ok(path) = std::env::var("ZEX_AUTO_FILE") {
+            let weak = view.downgrade();
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(900))
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    // 分号分隔可以一次开多个，用来验证标签栏
+                    for p in path.split(';').filter(|p| !p.is_empty()) {
+                        this.open_file_tab(p, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+
+        // 测试钩子：ZEX_AUTO_SWITCH=<mode>:<毫秒> —— 延迟切一次运行模式，
+        // 走的是下拉菜单**同一条**路径（含"把挂着的审批按新模式结掉"）。
+        //
+        // 为什么需要它：这个 bug 的形态是"任务跑一半时切模式不生效"，
+        // 而 Wayland 下没法注入鼠标去点下拉。不给一个确定性入口，
+        // 这条路径就只能靠人肉点，回归了也发现不了。
+        if let Ok(spec) = std::env::var("ZEX_AUTO_SWITCH") {
+            let (mode_txt, delay) = match spec.split_once(':') {
+                Some((m, d)) => (m.to_string(), d.parse::<u64>().unwrap_or(8000)),
+                None => (spec.clone(), 8000),
+            };
+            let mode = match mode_txt.as_str() {
+                "auto_edit" => zex_core::RunMode::AutoEdit,
+                "plan" => zex_core::RunMode::Plan,
+                "full_access" => zex_core::RunMode::FullAccess,
+                _ => zex_core::RunMode::Confirm,
+            };
+            let weak = view.downgrade();
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(delay))
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.run_mode = mode;
+                    let sid = zex_core::SessionId::from(this.active_session.clone());
+                    let _ = this.store.set_session_mode(&sid, mode);
+                    this.push_mode_to_kernel(mode, cx);
+                    cx.notify();
+                    eprintln!("ZEX_AUTO_SWITCH 已切到 {}", mode.label());
+                });
+            })
+            .detach();
+        }
+
+        // 测试钩子：ZEX_AUTO_VIEW=chat 启动后进对话视图。
+        //
+        // 自动任务那条路不走 `submit()`，所以视图会停在「工作台」——
+        // 想截「任务完成」那句话就必须能进对话视图，否则永远截到
+        // 工作台的待办列表，看起来像是提示没生效。
+        if std::env::var("ZEX_AUTO_VIEW").as_deref() == Ok("chat") {
+            let weak = view.downgrade();
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(700))
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.mode = ViewMode::Chat;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+
+        // 测试钩子：设了 ZEX_AUTO_PROMPT 就自动提交一条任务。
+        // 只用于无人值守地跑通 GUI 全链路（Wayland 下没法模拟输入）。
+        if let Ok(prompt) = std::env::var("ZEX_AUTO_PROMPT") {
+            if !prompt.trim().is_empty() {
+                let tx = view.read_with(cx, |v, _| v.cmd_tx.clone());
+                let session = view.read_with(cx, |v, _| v.active_session.clone());
+                {
+                    // 同步投递即可：内核那边是独立线程
+                    let mode = std::env::var("ZEX_AUTO_MODE")
+                        .ok()
+                        .map(|m| match m.as_str() {
+                            "auto_edit" => zex_core::RunMode::AutoEdit,
+                            "plan" => zex_core::RunMode::Plan,
+                            "full_access" => zex_core::RunMode::FullAccess,
+                            _ => zex_core::RunMode::Confirm,
+                        });
+                    let _ = tx.try_send(UiCommand::UserPrompt {
+                        session: zex_core::SessionId::from(session),
+                        text: prompt,
+                        attachments: vec![],
+                        model: None,
+                        mode,
+                        thinking: None,
+                        scope: None,
+                        automation: None,
+                    });
+                }
+            }
+        }
+
+        view
+    }) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("无法创建窗口: {e}");
+            return;
+        }
+    };
+    let _ = handle;
+
+    let weak = view.downgrade();
+    cx.spawn(async move |cx| {
+        while let Some(ev) = event_rx.recv().await {
+            let alive = weak
+                .update_in(cx, |this, window, cx| this.handle_event(ev, window, cx))
+                .is_ok();
+            if !alive {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 #[cfg(test)]

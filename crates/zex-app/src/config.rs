@@ -554,6 +554,359 @@ pub fn example_config() -> String {
     .to_string()
 }
 
+// ─── 首次运行：预置档案与启动状态 ───
+//
+// 这一段解决的是"装完打不开"：没有配置文件时过去直接 exit(1)，
+// 而 Windows 的 GUI 进程没有控制台，那行错误提示谁也看不到 ——
+// 用户看到的是双击之后窗口闪都不闪。
+//
+// 现在把"没有配置"当成一种正常初始状态：进向导，选一份预置档案，
+// 填密钥，保存完就能用。预置档案只是把 kind / base_url / 密钥变量名
+// 这些"用户不该被要求知道"的东西填好，服务商仍由用户自己选。
+
+/// 首次配置时预置的一份服务商档案。
+///
+/// 只填"用户不该被要求知道"的部分：协议类型、接口地址、密钥变量名、
+/// 起步模型。服务商本身仍由用户选 —— 预置不等于替用户决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderPreset {
+    /// 写进配置的 provider 名，同时是配置里的键。
+    pub name: &'static str,
+    /// 界面上显示的名字。
+    pub label: &'static str,
+    /// `openai-compat` 或 `anthropic`。
+    pub kind: &'static str,
+    /// 接口地址。不带 `/v1`，由 [`ProviderConfig::endpoint`] 补。
+    pub base_url: &'static str,
+    /// 密钥所在的环境变量名。`None` 表示这个服务商不需要密钥（本地模型）。
+    pub api_key_env: Option<&'static str>,
+    /// 起步模型名。
+    pub model: &'static str,
+    /// 一句话说明，写在卡片上。
+    pub note: &'static str,
+}
+
+/// 预置档案清单。
+///
+/// 排序即界面顺序，第一条是默认选中项。本地模型排在最后 ——
+/// 它是少数人的选择，但必须是可见的一项：没有 API 密钥的人
+/// 也得能启动，否则"填补了 key 就用不了"仍然是死路。
+pub fn presets() -> &'static [ProviderPreset] {
+    &[
+        ProviderPreset {
+            name: "deepseek",
+            label: "DeepSeek",
+            kind: "openai-compat",
+            base_url: "https://api.deepseek.com",
+            api_key_env: Some("DEEPSEEK_API_KEY"),
+            model: "deepseek-flash",
+            note: "国内直连，价格低。注册后在控制台获取 API Key。",
+        },
+        ProviderPreset {
+            name: "anthropic",
+            label: "Anthropic",
+            kind: "anthropic",
+            base_url: "https://api.anthropic.com",
+            api_key_env: Some("ANTHROPIC_API_KEY"),
+            model: "claude-sonnet-4-6",
+            note: "Claude 系列，长上下文与工具调用稳定。",
+        },
+        ProviderPreset {
+            name: "openai",
+            label: "OpenAI",
+            kind: "openai-compat",
+            base_url: "https://api.openai.com",
+            api_key_env: Some("OPENAI_API_KEY"),
+            model: "gpt-5",
+            note: "GPT 系列。",
+        },
+        ProviderPreset {
+            name: "local",
+            label: "本地模型",
+            kind: "openai-compat",
+            base_url: "http://127.0.0.1:11434",
+            api_key_env: None,
+            model: "llama3.2",
+            note: "Ollama 等本地服务，无需密钥。需先在本机拉取模型。",
+        },
+    ]
+}
+
+/// 按一份预置档案生成配置。
+///
+/// 只生成一个 provider + 默认模型，不碰任何既有字段 ——
+/// 调用方负责把它合并进现有配置（向导场景里是全新的）。
+pub fn config_from_preset(p: &ProviderPreset) -> FileConfig {
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        p.name.to_string(),
+        ProviderEntry {
+            kind: p.kind.to_string(),
+            base_url: p.base_url.to_string(),
+            api_key_env: p.api_key_env.map(str::to_string),
+            headers: BTreeMap::new(),
+            models: vec![p.model.to_string()],
+            params: BTreeMap::new(),
+        },
+    );
+    FileConfig {
+        providers,
+        default_model: Some(format!("{}/{}", p.name, p.model)),
+        ..FileConfig::default()
+    }
+}
+
+/// 启动时为什么需要配置。
+///
+/// 分开记是因为处理方式不同：「没有文件」可以直接引导，
+/// 「文件坏了」必须先保住现场，否则用户会在不知情的情况下丢掉原有设置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupReason {
+    /// 配置目录里没有 `config.json`。
+    NoConfig,
+    /// 有文件但解析失败，已备份原文件。
+    BrokenConfig {
+        /// 原文件的备份路径。备份失败时为 `None`。
+        backup: Option<PathBuf>,
+        /// serde 给出的解析错误。
+        detail: String,
+    },
+    /// 文件存在，但没有 `default_model`。
+    NoModel,
+    /// `default_model` 指向的 provider 在配置里不存在。
+    UnknownProvider {
+        /// 配置里写的名字。
+        want: String,
+        /// 实际定义了的名字。
+        have: Vec<String>,
+    },
+    /// 其它配置错误（例如环境变量缺了配套项）。
+    Other(String),
+}
+
+impl SetupReason {
+    /// 给用户看的一句话。
+    pub fn summary(&self) -> String {
+        match self {
+            Self::NoConfig => "还没有配置模型服务".to_string(),
+            Self::BrokenConfig { backup, .. } => match backup {
+                Some(p) => format!("原有配置文件无法解析，已备份为 {}，请重新配置", p.display()),
+                None => "原有配置文件无法解析，且备份失败——请先手动备份再继续".to_string(),
+            },
+            Self::NoModel => "配置文件里没有指定默认模型".to_string(),
+            Self::UnknownProvider { want, have } => format!(
+                "默认模型指向 `{want}`，但配置里只定义了：{}",
+                if have.is_empty() {
+                    "（无）".to_string()
+                } else {
+                    have.join("、")
+                }
+            ),
+            Self::Other(e) => e.clone(),
+        }
+    }
+}
+
+/// 启动结论：要么可以正常跑，要么需要用户先配一下。
+#[derive(Debug, Clone)]
+pub enum Startup {
+    /// 配置齐备。
+    Ready(Box<ResolvedConfig>),
+    /// 需要配置，附带原因。
+    NeedsSetup(SetupReason),
+}
+
+/// 判断当前能否启动。
+///
+/// 与 [`load`] 的区别只在于"失败了怎么办"：`load` 返回错误让调用方
+/// 自己决定，这里把错误翻译成"要不要进向导"。GUI 用这个，
+/// CLI 仍然用 `load` —— 终端里报错是合适的，弹窗口不合适。
+pub fn startup_state() -> Startup {
+    match load() {
+        Ok(cfg) => return Startup::Ready(Box::new(cfg)),
+        Err(e) => {
+            // 环境变量配置失败时，问题不在文件上，原样把错误交出去
+            if std::env::var("ZEX_PROVIDER").is_ok() || std::env::var("ZEX_BASE_URL").is_ok() {
+                return Startup::NeedsSetup(SetupReason::Other(e.to_string()));
+            }
+        }
+    }
+
+    classify_config_at(&config_dir().join("config.json"))
+}
+
+/// 只看文件本身判断启动状态（不含环境变量覆盖）。
+///
+/// 与 [`startup_state`] 分开是为了可测：测试要能指定任意路径，
+/// 而不是去改全局的 `ZEX_CONFIG_DIR`（测试并发时会互相踩）。
+fn classify_config_at(path: &std::path::Path) -> Startup {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<FileConfig>(&text) {
+            Err(e) => {
+                // 先备份再让用户重配：不备份的话，向导保存会直接覆盖，
+                // 用户几个月攒下的设置就没了
+                let backup = backup_broken_config(path).ok();
+                Startup::NeedsSetup(SetupReason::BrokenConfig {
+                    backup,
+                    detail: e.to_string(),
+                })
+            }
+            Ok(file) => match &file.default_model {
+                None => Startup::NeedsSetup(SetupReason::NoModel),
+                Some(dm) => {
+                    let provider = dm.split_once('/').map(|(p, _)| p.to_string());
+                    match provider {
+                        Some(name) if !file.providers.contains_key(&name) => {
+                            Startup::NeedsSetup(SetupReason::UnknownProvider {
+                                want: name,
+                                have: file.providers.keys().cloned().collect(),
+                            })
+                        }
+                        _ => Startup::NeedsSetup(SetupReason::Other(
+                            "配置已读取，但合并后的结果不可用".to_string(),
+                        )),
+                    }
+                }
+            },
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Startup::NeedsSetup(SetupReason::NoConfig)
+        }
+        Err(e) => Startup::NeedsSetup(SetupReason::Other(format!(
+            "无法读取 {}：{e}",
+            path.display()
+        ))),
+    }
+}
+
+/// 把无法解析的配置挪到一边，返回备份路径。
+///
+/// 用时间戳而不是固定后缀：同一秒内连续启动两次不能互相覆盖。
+/// 时间戳仍可能撞（两次都落在同一秒），所以撞了就加序号。
+pub fn backup_broken_config(path: &std::path::Path) -> Result<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for n in 0..100 {
+        let name = if n == 0 {
+            format!("config.json.broken-{stamp}")
+        } else {
+            format!("config.json.broken-{stamp}-{n}")
+        };
+        let dst = path.with_file_name(name);
+        if dst.exists() {
+            continue;
+        }
+        std::fs::rename(path, &dst)
+            .map_err(|e| Error::Config(format!("备份损坏的配置失败: {e}")))?;
+        return Ok(dst);
+    }
+    Err(Error::Config("备份损坏的配置失败：重名次数过多".into()))
+}
+
+/// 把密钥写进 `~/.zex/.env`。
+///
+/// 密钥不进 `config.json`：那个文件常被打印、贴进 issue、纳入版本控制。
+/// `.env` 单独存、单独限权，配置里只留变量名（见模块文档）。
+///
+/// 已有同名行则替换，没有则追加 —— 不能整份覆盖，用户可能还配了别的服务商。
+pub fn save_api_key(var: &str, value: &str) -> Result<()> {
+    save_api_key_at(&config_dir(), var, value)?;
+    // 当前进程立刻生效，不必等重启
+    set_env(var, value);
+    Ok(())
+}
+
+/// [`save_api_key`] 的可测版本：目录由调用方给，不碰全局环境变量。
+fn save_api_key_at(dir: &std::path::Path, var: &str, value: &str) -> Result<()> {
+    std::fs::create_dir_all(dir).map_err(|e| Error::Config(format!("创建配置目录失败: {e}")))?;
+    let path = dir.join(".env");
+
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut out = String::new();
+    let mut replaced = false;
+    for line in existing.lines() {
+        let key = line.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
+        if key == var {
+            out.push_str(&format!("{var}={value}\n"));
+            replaced = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !replaced {
+        out.push_str(&format!("{var}={value}\n"));
+    }
+
+    let tmp = dir.join(".env.tmp");
+    std::fs::write(&tmp, &out).map_err(|e| Error::Config(format!("写密钥失败: {e}")))?;
+    // 只给本人读写。Windows 上这个权限位不生效，忽略错误即可
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| Error::Config(format!("保存密钥失败: {e}")))?;
+    Ok(())
+}
+
+/// 读 `~/.zex/.env` 并注入环境变量。
+///
+/// 过去这一步是缺的：文档教用户把密钥写进 `.env`，却没有代码去读它，
+/// 于是只有那些自己在 shell 里 export 过的人才配得通。向导写完密钥
+/// 必须立即生效，所以启动时要先加载这个文件。
+///
+/// 已存在的环境变量优先 —— 用户在 shell 里显式指定的值不该被文件覆盖。
+pub fn load_env_file() {
+    load_env_file_from(&config_dir().join(".env"));
+}
+
+/// [`load_env_file`] 的可测版本：路径由调用方给。
+///
+/// 返回值是"实际设置了几个变量"，只用于测试与日志。
+fn load_env_file_from(path: &std::path::Path) -> usize {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let mut applied = 0;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        // `export KEY=v` 是 .env 里常见的写法（照抄 shell 脚本来的）。
+        // 不摘掉 `export ` 就会建出一个名叫 `export KEY` 的变量，
+        // 真正要的那个仍然是空的 —— 而且很难看出来。
+        let k = k.strip_prefix("export ").unwrap_or(k).trim();
+        let v = v.trim();
+        if k.is_empty() || std::env::var_os(k).is_some() {
+            continue;
+        }
+        set_env(k, v.trim_matches('"').trim_matches('\''));
+        applied += 1;
+    }
+    applied
+}
+
+/// 设置环境变量。
+///
+/// `std::env::set_var` 在 2024 edition 里是 unsafe：多线程环境下改环境
+/// 是数据竞争。这里的调用点只在启动早期（工作线程还没起来）和保存
+/// 密钥时（写完之后立刻重新加载）发生，不并发。
+#[allow(unsafe_code)]
+fn set_env(k: &str, v: &str) {
+    // SAFETY: 调用点都在工作线程创建之前，或由 UI 线程串行调用。
+    unsafe {
+        std::env::set_var(k, v);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,6 +964,220 @@ mod tests {
     #[test]
     fn rejects_unknown_kind() {
         assert!(parse_kind("gemini").is_err());
+    }
+
+    #[test]
+    fn every_preset_yields_a_usable_config() {
+        // 预置档案写错一个字，用户第一次启动就卡住。这里逐个验：
+        // 生成的配置能序列化、能解析、默认模型指向存在的 provider
+        for p in presets() {
+            let cfg = config_from_preset(p);
+            let text = serde_json::to_string(&cfg).unwrap();
+            let back: FileConfig = serde_json::from_str(&text).unwrap();
+            let dm = back.default_model.as_deref().unwrap();
+            assert_eq!(dm, format!("{}/{}", p.name, p.model));
+            let (provider, model) = dm.split_once('/').unwrap();
+            assert_eq!(model, p.model);
+            let entry = back
+                .providers
+                .get(provider)
+                .unwrap_or_else(|| panic!("预置 `{}` 的默认模型指向不存在的 provider", p.label));
+            assert_eq!(entry.kind, p.kind);
+            assert_eq!(entry.base_url, p.base_url);
+            // 接口地址不该带 /v1：endpoint 会补，带了也不会错，但统一一种写法
+            assert!(
+                !p.base_url.ends_with('/'),
+                "预置 `{}` 的地址带尾斜杠",
+                p.label
+            );
+        }
+    }
+
+    #[test]
+    fn preset_without_key_env_is_local() {
+        let local = presets()
+            .iter()
+            .find(|p| p.api_key_env.is_none())
+            .expect("必须有一个免密钥的预置，否则没密钥的用户无法启动");
+        assert!(local.base_url.contains("127.0.0.1") || local.base_url.contains("localhost"));
+    }
+
+    #[test]
+    fn classify_reports_missing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        match classify_config_at(&dir.path().join("config.json")) {
+            Startup::NeedsSetup(SetupReason::NoConfig) => {}
+            other => panic!("应判为缺配置，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_backs_up_broken_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "{ 这不是 JSON").unwrap();
+
+        match classify_config_at(&path) {
+            Startup::NeedsSetup(SetupReason::BrokenConfig { backup, .. }) => {
+                let backup = backup.expect("必须备份原文件");
+                assert!(backup.exists(), "备份文件不存在");
+                assert!(
+                    backup
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("config.json.broken-"),
+                    "备份名不对: {}",
+                    backup.display()
+                );
+                // 原文件已被移走，向导保存时就不会覆盖它
+                assert!(!path.exists(), "原文件应已移走");
+                // 备份内容必须与原文件一致，否则等于销毁证据
+                let kept = std::fs::read_to_string(&backup).unwrap();
+                assert_eq!(kept, "{ 这不是 JSON");
+            }
+            other => panic!("应判为损坏，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn backups_never_overwrite_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut made = Vec::new();
+        for _ in 0..3 {
+            std::fs::write(&path, "坏").unwrap();
+            made.push(backup_broken_config(&path).unwrap());
+        }
+        let uniq: std::collections::BTreeSet<_> = made.iter().collect();
+        assert_eq!(uniq.len(), 3, "备份路径必须互不相同: {made:?}");
+        for p in &made {
+            assert!(p.exists());
+        }
+    }
+
+    #[test]
+    fn classify_reports_missing_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"providers":{}}"#).unwrap();
+        match classify_config_at(&path) {
+            Startup::NeedsSetup(SetupReason::NoModel) => {}
+            other => panic!("应判为缺默认模型，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_reports_unknown_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"providers":{"anthropic":{"kind":"anthropic","base_url":"https://api.anthropic.com"}},
+                "default_model":"deepseek/deepseek-flash"}"#,
+        )
+        .unwrap();
+        match classify_config_at(&path) {
+            Startup::NeedsSetup(SetupReason::UnknownProvider { want, have }) => {
+                assert_eq!(want, "deepseek");
+                assert_eq!(have, vec!["anthropic".to_string()]);
+            }
+            other => panic!("应判为 provider 不存在，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reason_summaries_are_readable() {
+        // 这些文案会直接显示在向导首屏，不能是 Debug 输出
+        let cases = [
+            SetupReason::NoConfig,
+            SetupReason::NoModel,
+            SetupReason::BrokenConfig {
+                backup: Some(PathBuf::from("/tmp/config.json.broken-1")),
+                detail: "expected value".into(),
+            },
+            SetupReason::UnknownProvider {
+                want: "x".into(),
+                have: vec!["y".into()],
+            },
+        ];
+        for c in cases {
+            let s = c.summary();
+            assert!(!s.is_empty());
+            assert!(!s.contains("SetupReason"), "文案里漏了内部名字: {s}");
+        }
+    }
+
+    #[test]
+    fn api_key_replaces_existing_line_and_keeps_others() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "ANTHROPIC_API_KEY=old\nOTHER=keep\n",
+        )
+        .unwrap();
+
+        save_api_key_at(dir.path(), "ANTHROPIC_API_KEY", "new").unwrap();
+        let text = std::fs::read_to_string(dir.path().join(".env")).unwrap();
+        assert!(text.contains("ANTHROPIC_API_KEY=new"));
+        assert!(!text.contains("ANTHROPIC_API_KEY=old"));
+        assert!(text.contains("OTHER=keep"), "别的密钥被冲掉了: {text}");
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("ANTHROPIC_API_KEY="))
+                .count(),
+            1,
+            "出现了重复行: {text}"
+        );
+    }
+
+    #[test]
+    fn api_key_appends_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        save_api_key_at(dir.path(), "DEEPSEEK_API_KEY", "sk-x").unwrap();
+        let text = std::fs::read_to_string(dir.path().join(".env")).unwrap();
+        assert_eq!(text.trim(), "DEEPSEEK_API_KEY=sk-x");
+    }
+
+    #[test]
+    fn env_file_is_parsed_and_quotes_stripped() {
+        // 这个功能此前完全缺失：文档教用户把密钥写进 `.env`，
+        // 却没有代码读它 —— 只有自己在 shell 里 export 过的人才配得通。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        std::fs::write(
+            &path,
+            "# 注释行\nZEX_TEST_ENV_A=plain\nZEX_TEST_ENV_B=\"quoted\"\nexport ZEX_TEST_ENV_C=has_export\n",
+        )
+        .unwrap();
+
+        let n = load_env_file_from(&path);
+        assert_eq!(std::env::var("ZEX_TEST_ENV_A").unwrap(), "plain");
+        assert_eq!(std::env::var("ZEX_TEST_ENV_B").unwrap(), "quoted");
+        // `export KEY=v` 也要认：这是 .env 里很常见的写法
+        assert_eq!(std::env::var("ZEX_TEST_ENV_C").unwrap(), "has_export");
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn env_file_does_not_override_existing() {
+        // 用户在 shell 里显式给的优先级更高：文件不该盖掉它
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        // SAFETY: 测试进程里没有其它线程在读写这个变量
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("ZEX_TEST_ENV_EXIST", "from-shell");
+        }
+        std::fs::write(&path, "ZEX_TEST_ENV_EXIST=from-file\n").unwrap();
+        load_env_file_from(&path);
+        assert_eq!(std::env::var("ZEX_TEST_ENV_EXIST").unwrap(), "from-shell");
+    }
+
+    #[test]
+    fn env_file_missing_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_env_file_from(&dir.path().join(".env")), 0);
     }
 
     #[test]

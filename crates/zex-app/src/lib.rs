@@ -22,6 +22,7 @@ pub mod models_dev;
 pub mod planner;
 /// 自动任务的调度循环。
 pub mod scheduler;
+pub mod setup;
 /// 界面配色。所有颜色从 `Palette` 取，渲染代码不写字面量。
 pub mod theme;
 /// 自绘标题栏的窗口动作（拖动 / 最大化还原）。Windows 上绕过 gpui 的两个缺陷。
