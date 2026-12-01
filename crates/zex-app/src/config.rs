@@ -345,18 +345,52 @@ pub fn load() -> Result<ResolvedConfig> {
 /// 只是**起点**：配置里写了 `models` 就以配置为准。模型上下线比程序发版快，
 /// 这里列的东西用户随时能覆盖。
 fn builtin_models(provider: &str) -> &'static [&'static str] {
-    match provider.to_ascii_lowercase().as_str() {
-        // DeepSeek 现行模型（官方定价页，2026-11）：
-        // deepseek-flash 与 deepseek-v4-pro。旧的 deepseek-chat /
-        // deepseek-reasoner 已不在文档里，仍可调用但会映射到新模型。
-        "deepseek" => &["deepseek-flash", "deepseek-v4-pro"],
-        "anthropic" | "claude" => &["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
-        "openai" | "gpt" => &["gpt-5", "gpt-5-mini", "o4"],
-        "moonshot" | "moonshotai" | "kimi" => &["kimi-k2", "kimi-k2-turbo"],
-        "google" | "gemini" => &["gemini-2.5-pro", "gemini-2.5-flash"],
-        _ => &[],
-    }
+    // 直接查预置档案，而不是另抄一份清单。
+    // 抄一份的后果是两边漂移：向导里加了通义千问，设置页的模型下拉里没有，
+    // 用户会以为这个 provider 没被支持。
+    let key = provider.to_ascii_lowercase();
+    let name = ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == key)
+        .map(|(_, canonical)| *canonical)
+        .unwrap_or(key.as_str());
+
+    presets()
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.models)
+        .unwrap_or(&[])
 }
+
+/// provider 的别名 → 预置档案里的正式名。
+///
+/// 用户手写配置时常写 `claude`、`kimi` 这类习惯叫法，认不出来就退化成
+/// "没有模型清单"，下拉框空着，看起来像坏了。
+const ALIASES: &[(&str, &str)] = &[
+    ("claude", "anthropic"),
+    ("gpt", "openai"),
+    ("kimi", "moonshot"),
+    ("moonshotai", "moonshot"),
+    ("glm", "zhipu"),
+    ("bigmodel", "zhipu"),
+    ("qwen", "qwen"),
+    ("dashscope", "qwen"),
+    ("tongyi", "qwen"),
+    ("ernie", "qianfan"),
+    ("wenxin", "qianfan"),
+    ("baidu", "qianfan"),
+    ("volc", "doubao"),
+    ("ark", "doubao"),
+    ("tencent", "hunyuan"),
+    ("xunfei", "spark"),
+    ("iflytek", "spark"),
+    ("step", "stepfun"),
+    ("silicon", "siliconflow"),
+    ("siliconcloud", "siliconflow"),
+    ("lingyiwanwu", "yi"),
+    ("01ai", "yi"),
+    ("ollama", "local"),
+];
 
 /// 一个 provider 的可选模型清单。
 ///
@@ -568,66 +602,233 @@ pub fn example_config() -> String {
 ///
 /// 只填"用户不该被要求知道"的部分：协议类型、接口地址、密钥变量名、
 /// 起步模型。服务商本身仍由用户选 —— 预置不等于替用户决定。
+///
+/// 模型名一定会过时（厂商上下线比程序发版快），所以向导里允许改。
+/// 这里给的是"大概率还能用"的起点，不是权威清单。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderPreset {
     /// 写进配置的 provider 名，同时是配置里的键。
     pub name: &'static str,
     /// 界面上显示的名字。
     pub label: &'static str,
+    /// 分组：界面按这个分节显示。
+    pub group: PresetGroup,
     /// `openai-compat` 或 `anthropic`。
     pub kind: &'static str,
-    /// 接口地址。不带 `/v1`，由 [`ProviderConfig::endpoint`] 补。
+    /// 接口地址。不带版本段时由 [`zex_llm::ProviderConfig::endpoint`] 补 `/v1`。
     pub base_url: &'static str,
-    /// 密钥所在的环境变量名。`None` 表示这个服务商不需要密钥（本地模型）。
+    /// 密钥所在的环境变量名。`None` 表示不需要密钥（本地模型、自定义由用户填）。
     pub api_key_env: Option<&'static str>,
-    /// 起步模型名。
-    pub model: &'static str,
+    /// 起步模型清单，第一个是默认选中项。
+    pub models: &'static [&'static str],
     /// 一句话说明，写在卡片上。
     pub note: &'static str,
+    /// 需要用户自己填接口地址（自定义服务商）。
+    pub custom: bool,
+}
+
+/// 预置档案的分组。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresetGroup {
+    /// 国内服务商。
+    Domestic,
+    /// 国际服务商。
+    Global,
+    /// 本地推理服务。
+    Local,
+    /// 自定义端点。
+    Custom,
+}
+
+impl PresetGroup {
+    /// 分组标题。
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Domestic => "国内服务商",
+            Self::Global => "国际服务商",
+            Self::Local => "本地模型",
+            Self::Custom => "其它",
+        }
+    }
 }
 
 /// 预置档案清单。
 ///
-/// 排序即界面顺序，第一条是默认选中项。本地模型排在最后 ——
-/// 它是少数人的选择，但必须是可见的一项：没有 API 密钥的人
-/// 也得能启动，否则"填补了 key 就用不了"仍然是死路。
+/// 顺序即界面顺序。国内服务商排在前面：这是个中文项目，
+/// 大多数用户会从这些里选，而它们过去都不在列表里。
+///
+/// 接口地址在 2026-12 核对过。厂商改端点的成本很低，所以向导里
+/// 允许用户自行修改地址与模型名 —— 写死一个过时的值不该导致配不通。
 pub fn presets() -> &'static [ProviderPreset] {
     &[
+        // ── 国内 ──
         ProviderPreset {
             name: "deepseek",
             label: "DeepSeek",
+            group: PresetGroup::Domestic,
             kind: "openai-compat",
             base_url: "https://api.deepseek.com",
             api_key_env: Some("DEEPSEEK_API_KEY"),
-            model: "deepseek-flash",
-            note: "国内直连，价格低。注册后在控制台获取 API Key。",
+            models: &["deepseek-flash", "deepseek-v4-pro"],
+            note: "价格低，国内直连稳定。",
+            custom: false,
         },
+        ProviderPreset {
+            name: "qwen",
+            label: "通义千问",
+            group: PresetGroup::Domestic,
+            kind: "openai-compat",
+            base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            api_key_env: Some("DASHSCOPE_API_KEY"),
+            models: &["qwen-max", "qwen-plus", "qwen-turbo"],
+            note: "阿里云百炼平台，兼容模式接入。",
+            custom: false,
+        },
+        ProviderPreset {
+            name: "moonshot",
+            label: "月之暗面 Kimi",
+            group: PresetGroup::Domestic,
+            kind: "openai-compat",
+            base_url: "https://api.moonshot.cn",
+            api_key_env: Some("MOONSHOT_API_KEY"),
+            models: &["kimi-k2", "kimi-k2-turbo"],
+            note: "长文本处理见长。",
+            custom: false,
+        },
+        ProviderPreset {
+            name: "zhipu",
+            label: "智谱 GLM",
+            group: PresetGroup::Domestic,
+            kind: "openai-compat",
+            base_url: "https://open.bigmodel.cn/api/paas/v4",
+            api_key_env: Some("ZHIPU_API_KEY"),
+            models: &["glm-4.6", "glm-4-plus", "glm-4-flash"],
+            note: "智谱开放平台，原生兼容 OpenAI 协议。",
+            custom: false,
+        },
+        ProviderPreset {
+            name: "doubao",
+            label: "豆包（火山方舟）",
+            group: PresetGroup::Domestic,
+            kind: "openai-compat",
+            base_url: "https://ark.cn-beijing.volces.com/api/v3",
+            api_key_env: Some("ARK_API_KEY"),
+            models: &["doubao-pro-32k", "doubao-lite-32k"],
+            note: "字节跳动，需在方舟控制台创建推理接入点。",
+            custom: false,
+        },
+        ProviderPreset {
+            name: "hunyuan",
+            label: "腾讯混元",
+            group: PresetGroup::Domestic,
+            kind: "openai-compat",
+            base_url: "https://api.hunyuan.cloud.tencent.com",
+            api_key_env: Some("HUNYUAN_API_KEY"),
+            models: &["hunyuan-turbo", "hunyuan-lite"],
+            note: "腾讯云大模型平台。",
+            custom: false,
+        },
+        ProviderPreset {
+            name: "qianfan",
+            label: "文心一言（百度千帆）",
+            group: PresetGroup::Domestic,
+            kind: "openai-compat",
+            base_url: "https://qianfan.baidubce.com/v2",
+            api_key_env: Some("QIANFAN_API_KEY"),
+            models: &["ernie-4.5-turbo-128k", "ernie-speed-128k"],
+            note: "百度智能云千帆平台的兼容端点。",
+            custom: false,
+        },
+        ProviderPreset {
+            name: "spark",
+            label: "讯飞星火",
+            group: PresetGroup::Domestic,
+            kind: "openai-compat",
+            base_url: "https://spark-api-open.xf-yun.com",
+            api_key_env: Some("SPARK_API_KEY"),
+            models: &["4.0Ultra", "generalv3.5"],
+            note: "讯飞开放平台，HTTP 兼容接口。",
+            custom: false,
+        },
+        ProviderPreset {
+            name: "stepfun",
+            label: "阶跃星辰",
+            group: PresetGroup::Domestic,
+            kind: "openai-compat",
+            base_url: "https://api.stepfun.com",
+            api_key_env: Some("STEP_API_KEY"),
+            models: &["step-2-16k", "step-1-32k"],
+            note: "Step 系列，多模态推理。",
+            custom: false,
+        },
+        ProviderPreset {
+            name: "siliconflow",
+            label: "硅基流动",
+            group: PresetGroup::Domestic,
+            kind: "openai-compat",
+            base_url: "https://api.siliconflow.cn",
+            api_key_env: Some("SILICONFLOW_API_KEY"),
+            models: &["deepseek-ai/DeepSeek-V3", "Qwen/Qwen2.5-72B-Instruct"],
+            note: "聚合平台：一把密钥调用多家开源模型。",
+            custom: false,
+        },
+        ProviderPreset {
+            name: "yi",
+            label: "零一万物",
+            group: PresetGroup::Domestic,
+            kind: "openai-compat",
+            base_url: "https://api.lingyiwanwu.com",
+            api_key_env: Some("YI_API_KEY"),
+            models: &["yi-lightning", "yi-large"],
+            note: "Yi 系列模型。",
+            custom: false,
+        },
+        // ── 国际 ──
         ProviderPreset {
             name: "anthropic",
             label: "Anthropic",
+            group: PresetGroup::Global,
             kind: "anthropic",
             base_url: "https://api.anthropic.com",
             api_key_env: Some("ANTHROPIC_API_KEY"),
-            model: "claude-sonnet-4-6",
+            models: &["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"],
             note: "Claude 系列，长上下文与工具调用稳定。",
+            custom: false,
         },
         ProviderPreset {
             name: "openai",
             label: "OpenAI",
+            group: PresetGroup::Global,
             kind: "openai-compat",
             base_url: "https://api.openai.com",
             api_key_env: Some("OPENAI_API_KEY"),
-            model: "gpt-5",
+            models: &["gpt-5", "gpt-5-mini", "o4"],
             note: "GPT 系列。",
+            custom: false,
         },
+        // ── 本地 ──
         ProviderPreset {
             name: "local",
-            label: "本地模型",
+            label: "本地模型（Ollama 等）",
+            group: PresetGroup::Local,
             kind: "openai-compat",
             base_url: "http://127.0.0.1:11434",
             api_key_env: None,
-            model: "llama3.2",
-            note: "Ollama 等本地服务，无需密钥。需先在本机拉取模型。",
+            models: &["llama3.2", "qwen2.5", "deepseek-r1"],
+            note: "本机推理，不需要密钥。需先拉取模型。",
+            custom: false,
+        },
+        // ── 其它 ──
+        ProviderPreset {
+            name: "custom",
+            label: "自定义服务商",
+            group: PresetGroup::Custom,
+            kind: "openai-compat",
+            base_url: "",
+            api_key_env: Some("CUSTOM_API_KEY"),
+            models: &[""],
+            note: "任何 OpenAI 兼容端点，地址与模型名自己填。",
+            custom: true,
         },
     ]
 }
@@ -637,6 +838,14 @@ pub fn presets() -> &'static [ProviderPreset] {
 /// 只生成一个 provider + 默认模型，不碰任何既有字段 ——
 /// 调用方负责把它合并进现有配置（向导场景里是全新的）。
 pub fn config_from_preset(p: &ProviderPreset) -> FileConfig {
+    let models: Vec<String> = p
+        .models
+        .iter()
+        .filter(|m| !m.is_empty())
+        .map(|m| (*m).to_string())
+        .collect();
+    let first = models.first().cloned().unwrap_or_default();
+
     let mut providers = BTreeMap::new();
     providers.insert(
         p.name.to_string(),
@@ -645,13 +854,17 @@ pub fn config_from_preset(p: &ProviderPreset) -> FileConfig {
             base_url: p.base_url.to_string(),
             api_key_env: p.api_key_env.map(str::to_string),
             headers: BTreeMap::new(),
-            models: vec![p.model.to_string()],
+            models,
             params: BTreeMap::new(),
         },
     );
     FileConfig {
         providers,
-        default_model: Some(format!("{}/{}", p.name, p.model)),
+        default_model: if first.is_empty() {
+            None
+        } else {
+            Some(format!("{}/{}", p.name, first))
+        },
         ..FileConfig::default()
     }
 }
@@ -989,22 +1202,51 @@ mod tests {
             let cfg = config_from_preset(p);
             let text = serde_json::to_string(&cfg).unwrap();
             let back: FileConfig = serde_json::from_str(&text).unwrap();
-            let dm = back.default_model.as_deref().unwrap();
-            assert_eq!(dm, format!("{}/{}", p.name, p.model));
-            let (provider, model) = dm.split_once('/').unwrap();
-            assert_eq!(model, p.model);
             let entry = back
                 .providers
-                .get(provider)
-                .unwrap_or_else(|| panic!("预置 `{}` 的默认模型指向不存在的 provider", p.label));
+                .get(p.name)
+                .unwrap_or_else(|| panic!("预置 `{}` 没生成 provider", p.label));
+
             assert_eq!(entry.kind, p.kind);
             assert_eq!(entry.base_url, p.base_url);
-            // 接口地址不该带 /v1：endpoint 会补，带了也不会错，但统一一种写法
             assert!(
                 !p.base_url.ends_with('/'),
                 "预置 `{}` 的地址带尾斜杠",
                 p.label
             );
+
+            // 自定义档案的地址与模型由用户填，生成结果里为空是预期的
+            if p.custom {
+                assert!(p.base_url.is_empty());
+                assert!(back.default_model.is_none(), "自定义档案不该预置默认模型");
+                continue;
+            }
+
+            let first = p.models.first().expect("每个预置至少要有一个模型");
+            assert!(!first.is_empty(), "预置 `{}` 的模型名是空的", p.label);
+            let dm = back
+                .default_model
+                .as_deref()
+                .unwrap_or_else(|| panic!("预置 `{}` 没有默认模型", p.label));
+            assert_eq!(dm, format!("{}/{}", p.name, first));
+            assert_eq!(entry.models, p.models.to_vec());
+
+            // 地址要么是裸域（`endpoint()` 补 /v1 正好对），
+            // 要么路径本身以版本段结尾（不再补）。
+            // 危险的是第三种：带了路径却不以版本段结尾 —— 会被补成
+            // `/api/paas/v1/chat/...` 这种 404，而用户看不出原因。
+            let after_scheme = p.base_url.split("://").nth(1).unwrap_or(p.base_url);
+            if after_scheme.contains('/') {
+                let last = p.base_url.rsplit('/').next().unwrap_or("");
+                let versioned = last.len() > 1
+                    && last.starts_with('v')
+                    && last[1..].chars().all(|c| c.is_ascii_digit());
+                assert!(
+                    versioned,
+                    "预置 `{}` 的地址 `{}` 带路径但不以版本段结尾，endpoint() 会再补 /v1 拼出 404",
+                    p.label, p.base_url
+                );
+            }
         }
     }
 
@@ -1258,6 +1500,86 @@ mod tests {
         let fresh = config_from_preset(preset);
         assert_eq!(merged.providers.len(), fresh.providers.len());
         assert_eq!(merged.default_model, fresh.default_model);
+    }
+
+    #[test]
+    fn aliases_point_at_real_presets() {
+        // 别名写错一个字母，用户的习惯叫法就认不出来，
+        // 模型下拉空着，看起来像这个 provider 坏了
+        for (alias, canonical) in ALIASES {
+            assert!(
+                presets().iter().any(|p| p.name == *canonical),
+                "别名 `{alias}` 指向的 `{canonical}` 不在预置清单里"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_actually_resolves() {
+        // 走一遍真实查询路径，而不是只看表
+        let claude = builtin_models("claude");
+        assert!(
+            claude.iter().any(|m| m.contains("claude")),
+            "claude 别名没解析到模型"
+        );
+        let kimi = builtin_models("kimi");
+        assert!(!kimi.is_empty(), "kimi 别名没解析到模型");
+        // 大小写不敏感
+        assert_eq!(builtin_models("KIMI"), builtin_models("kimi"));
+        // 不认识的 provider 给空清单（而不是 panic 或乱猜）
+        assert!(builtin_models("no-such-provider").is_empty());
+    }
+
+    #[test]
+    fn domestic_major_providers_are_present() {
+        // 国内主流厂商漏一个，用户就得自己手写配置（很多人到这一步就放弃了）。
+        // 这里钉住清单，删掉任何一个都会让测试红
+        let want = [
+            "deepseek",
+            "qwen",
+            "moonshot",
+            "zhipu",
+            "doubao",
+            "hunyuan",
+            "qianfan",
+            "spark",
+            "stepfun",
+            "siliconflow",
+            "yi",
+        ];
+        let names: Vec<&str> = presets().iter().map(|p| p.name).collect();
+        for w in want {
+            assert!(names.contains(&w), "缺少国内预置：{w}（现有：{names:?}）");
+        }
+    }
+
+    #[test]
+    fn every_group_has_at_least_one_preset() {
+        for group in [
+            PresetGroup::Domestic,
+            PresetGroup::Global,
+            PresetGroup::Local,
+            PresetGroup::Custom,
+        ] {
+            assert!(
+                presets().iter().any(|p| p.group == group),
+                "分组 `{}` 是空的，界面上会渲染出一个空标题",
+                group.title()
+            );
+        }
+    }
+
+    #[test]
+    fn provider_names_are_unique() {
+        let mut seen = std::collections::BTreeSet::new();
+        for p in presets() {
+            assert!(seen.insert(p.name), "预置名重复: {}", p.name);
+            assert!(
+                zex_extension::store_db::valid_app_id(p.name),
+                "预置名 `{}` 不能直接做配置键",
+                p.name
+            );
+        }
     }
 
     #[test]
