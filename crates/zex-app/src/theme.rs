@@ -18,6 +18,99 @@
 
 use std::sync::{OnceLock, RwLock};
 
+/// 主题的背景图。
+///
+/// 只铺在主区域（消息流）上，侧栏和面板保持实色 —— 整窗铺图需要把
+/// 界面改成半透明，而 GPUI 没有背景模糊，半透明面板会让图直接压在
+/// 字后面，读起来很吃力。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundSpec {
+    /// 图片路径。相对路径的基准是主题文件所在目录。
+    pub image: std::path::PathBuf,
+    /// 图与底色混合的比例，0.0–1.0。解析时已夹到范围内。
+    pub opacity: f32,
+    /// 铺法。
+    pub fit: BgFit,
+    /// 铺到哪些区域。
+    pub scope: BgScope,
+}
+
+/// 背景图铺到哪些区域。
+///
+/// 往侧栏铺不是"把侧栏也画一遍图"：侧栏底色改成透明，背景层挂在
+/// 侧栏和主区域的共同容器上，图从下面透上来。这样两边的图是同一张、
+/// 位置连续 —— 各画一遍会在侧栏边界处错位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BgScope {
+    /// 只铺主区域（消息流）。侧栏和右侧面板保持原色。
+    #[default]
+    Main,
+    /// 主区域 + 左侧栏。侧栏的底色改由背景图接替。
+    Sidebar,
+}
+
+impl BgScope {
+    /// 认配置文件里的写法。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "main" => Some(Self::Main),
+            "sidebar" => Some(Self::Sidebar),
+            _ => None,
+        }
+    }
+
+    /// 写回配置用的名字。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Sidebar => "sidebar",
+        }
+    }
+
+    /// 背景层是否要挂在侧栏和主区域的共同容器上。
+    pub fn covers_sidebar(self) -> bool {
+        matches!(self, Self::Sidebar)
+    }
+}
+
+/// 背景图的铺法。
+///
+/// 只有两种：GPUI 的 `ObjectFit` 不支持平铺，做不出重复纹理。想要纹理感，
+/// 把图本身画成一张大图用 `cover`，比在半成品上堆网格稳。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BgFit {
+    /// 铺满，超出的部分裁掉。照片类图片用这个。
+    #[default]
+    Cover,
+    /// 完整放进可见区，剩下的露出底色。不想裁掉画面时用。
+    Contain,
+}
+
+impl BgFit {
+    /// 认配置文件里的写法。认不出返回 `None`，由调用处决定怎么报。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cover" => Some(Self::Cover),
+            "contain" => Some(Self::Contain),
+            _ => None,
+        }
+    }
+
+    /// 写回配置用的名字。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cover => "cover",
+            Self::Contain => "contain",
+        }
+    }
+}
+
+/// 没写 `opacity` 时的默认值。
+///
+/// 取 0.55 而不是更高：正文是直接画在底色上的（助手回复没有气泡），
+/// 图再重一点，浅色主题下深色照片会把字压得看不清。
+pub const DEFAULT_BG_OPACITY: f32 = 0.55;
+
 /// 一套完整的界面配色。
 ///
 /// 字段按用途分组：底色从浅到深分档，文字从重到轻分档，品牌色单独一组。
@@ -193,6 +286,31 @@ pub fn palette() -> Palette {
 }
 
 /// 换一套配色。下一次渲染生效。
+/// 当前生效的背景图。与配色分开存：`Palette` 是 `Copy` 的 `u32` 表，
+/// 塞进去会让 89 处 `palette().bg_*` 全部退化成非 `Copy`。
+static BG: OnceLock<RwLock<Option<BackgroundSpec>>> = OnceLock::new();
+
+fn bg_cell() -> &'static RwLock<Option<BackgroundSpec>> {
+    BG.get_or_init(|| RwLock::new(None))
+}
+
+/// 当前生效的背景图。`None` 表示纯色界面。
+pub fn background() -> Option<BackgroundSpec> {
+    match bg_cell().read() {
+        Ok(g) => g.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+fn set_background(next: Option<BackgroundSpec>) {
+    let cell = bg_cell();
+    match cell.write() {
+        Ok(mut g) => *g = next,
+        Err(poisoned) => *poisoned.into_inner() = next,
+    }
+}
+
+/// 换一套配色。下一次渲染生效。
 pub fn set_palette(next: Palette) {
     match cell().write() {
         Ok(mut guard) => *guard = next,
@@ -268,6 +386,22 @@ pub struct RawPalette {
     pub danger_soft: Option<String>,
     /// 遮罩。
     pub overlay: Option<String>,
+    /// 主区域的背景图。不写就是纯色。
+    pub background: Option<RawBackground>,
+}
+
+/// 主题文件里 `background` 段的原始写法。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawBackground {
+    /// 图片路径。相对路径以主题文件所在目录为基准。
+    pub image: Option<String>,
+    /// 与底色的混合比例，0.0–1.0。
+    pub opacity: Option<f32>,
+    /// `cover` / `contain`。
+    pub fit: Option<String>,
+    /// `main` / `sidebar`：铺到哪些区域。
+    pub scope: Option<String>,
 }
 
 /// 解析 `#rrggbb` / `#rgb` / `rrggbb`。带 alpha 的八位形式只取前六位。
@@ -344,6 +478,10 @@ pub struct ResolvedTheme {
     pub light: Palette,
     /// 深色那套。
     pub dark: Palette,
+    /// 浅色那套的背景图。
+    pub light_bg: Option<BackgroundSpec>,
+    /// 深色那套的背景图。
+    pub dark_bg: Option<BackgroundSpec>,
     /// 解析过程中跳过的东西（颜色值写错之类）。非空时应该让用户看见。
     pub problems: Vec<String>,
 }
@@ -353,18 +491,41 @@ impl ResolvedTheme {
     pub fn palette(&self, dark: bool) -> Palette {
         if dark { self.dark } else { self.light }
     }
+
+    /// 按深浅取对应的背景图。没配就是 `None`（纯色界面）。
+    ///
+    /// 深浅各配各的：深色主题配一张浅色照片，正文会被压得发灰。
+    pub fn background(&self, dark: bool) -> Option<BackgroundSpec> {
+        if dark {
+            self.dark_bg.clone()
+        } else {
+            self.light_bg.clone()
+        }
+    }
 }
 
-/// 把一份主题文件解析成可用的主题。返回 `None` 表示连名字或 JSON 都不成立。
+/// 把一份主题文件解析成可用的主题。
+///
+/// 不带基准目录的版本：背景图的相对路径原样保留，交给调用方解析。
+/// 真正加载主题请用 [`resolve_in`]，它知道文件在哪。
 pub fn resolve(file: &ThemeFile) -> ResolvedTheme {
+    resolve_in(file, None)
+}
+
+/// 同 [`resolve`]，但知道主题文件所在目录，可以用来解析背景图的相对路径。
+pub fn resolve_in(file: &ThemeFile, base: Option<&std::path::Path>) -> ResolvedTheme {
     let mut problems = Vec::new();
     let mut light = Palette::light();
     let mut dark = Palette::dark();
+    let mut light_bg = None;
+    let mut dark_bg = None;
     if let Some(raw) = &file.light {
         overlay_raw(&mut light, raw, &mut problems);
+        light_bg = resolve_background(raw.background.as_ref(), base, "light", &mut problems);
     }
     if let Some(raw) = &file.dark {
         overlay_raw(&mut dark, raw, &mut problems);
+        dark_bg = resolve_background(raw.background.as_ref(), base, "dark", &mut problems);
     }
     // 深浅标记不跟着文件走：它由"这是 light 段还是 dark 段"决定，
     // 让用户在颜色里写一个 is_dark 只会自相矛盾
@@ -374,8 +535,77 @@ pub fn resolve(file: &ThemeFile) -> ResolvedTheme {
         name: file.name.clone(),
         light,
         dark,
+        light_bg,
+        dark_bg,
         problems,
     }
+}
+
+/// 解析 `background` 段。没写 image 就当没配背景（不是错误）。
+fn resolve_background(
+    raw: Option<&RawBackground>,
+    base: Option<&std::path::Path>,
+    label: &str,
+    problems: &mut Vec<String>,
+) -> Option<BackgroundSpec> {
+    let raw = raw?;
+    let name = raw
+        .image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let path = std::path::Path::new(name);
+    let image = match (path.is_absolute(), base) {
+        (true, _) => path.to_path_buf(),
+        (false, Some(dir)) => dir.join(path),
+        // 没有基准目录时原样留着：调用方（测试、手动构造）自己知道怎么解析
+        (false, None) => path.to_path_buf(),
+    };
+
+    let opacity = match raw.opacity {
+        Some(v) if v.is_finite() => v.clamp(0.0, 1.0),
+        Some(v) => {
+            problems.push(format!(
+                "`{label}.background.opacity` 的值 `{v}` 不是有效数字，已用默认 {DEFAULT_BG_OPACITY}"
+            ));
+            DEFAULT_BG_OPACITY
+        }
+        None => DEFAULT_BG_OPACITY,
+    };
+
+    let fit = match raw.fit.as_deref() {
+        None => BgFit::default(),
+        Some(s) => match BgFit::parse(s) {
+            Some(f) => f,
+            None => {
+                problems.push(format!(
+                    "`{label}.background.fit` 的值 `{s}` 不认识（只有 cover / contain），已用 cover"
+                ));
+                BgFit::Cover
+            }
+        },
+    };
+
+    let scope = match raw.scope.as_deref() {
+        None => BgScope::default(),
+        Some(s) => match BgScope::parse(s) {
+            Some(v) => v,
+            None => {
+                problems.push(format!(
+                    "`{label}.background.scope` 的值 `{s}` 不认识（只有 main / sidebar），已用 main"
+                ));
+                BgScope::Main
+            }
+        },
+    };
+
+    Some(BackgroundSpec {
+        image,
+        opacity,
+        fit,
+        scope,
+    })
 }
 
 /// 主题文件放在哪：`~/.zex/themes/`。
@@ -410,10 +640,22 @@ pub fn load_dir(dir: &std::path::Path) -> (Vec<ResolvedTheme>, Vec<String>) {
         };
         match serde_json::from_str::<ThemeFile>(&text) {
             Ok(file) => {
-                let mut resolved = resolve(&file);
+                let mut resolved = resolve_in(&file, Some(dir));
                 // 问题前面挂上文件名，用户才知道该去改哪个
                 for p in resolved.problems.drain(..) {
                     problems.push(format!("{name}: {p}"));
+                }
+                // 背景图写错路径的话，界面上只会"看起来没生效"。加载前
+                // 先 stat 一次，让问题在设置页里就看得见，不用去翻日志
+                for (label, bg) in [("light", &resolved.light_bg), ("dark", &resolved.dark_bg)] {
+                    if let Some(bg) = bg {
+                        if !bg.image.exists() {
+                            problems.push(format!(
+                                "{name}: {label}.background.image 找不到文件（{}）",
+                                bg.image.display()
+                            ));
+                        }
+                    }
                 }
                 themes.push(resolved);
             }
@@ -550,16 +792,31 @@ pub fn apply(system_dark: bool) -> Palette {
         };
         // 选中的主题找不到就退回内置：可能是名字写错了，也可能是那个文件
         // 刚被删掉。都不该让界面没颜色可用
-        let picked = st
+        let theme = st
             .prefs
             .name
             .as_ref()
-            .and_then(|n| st.themes.iter().find(|t| &t.name == n))
-            .map(|t| t.palette(dark));
-        picked.unwrap_or_else(|| Palette::for_dark(dark))
+            .and_then(|n| st.themes.iter().find(|t| &t.name == n));
+        let picked = theme.map(|t| t.palette(dark));
+        let bg = theme.and_then(|t| t.background(dark));
+        (picked.unwrap_or_else(|| Palette::for_dark(dark)), bg)
     });
-    set_palette(chosen);
-    chosen
+    set_palette(chosen.0);
+    // 内置配色没有背景图，这里一并清掉：换回内置主题时不该留着上一套的图
+    set_background(chosen.1.clone());
+    // 背景图出问题（路径写错、文件被删）时界面上只会"看起来没生效"，
+    // 没有任何提示。留一行日志，至少能查
+    match &chosen.1 {
+        Some(bg) => tracing::info!(
+            "背景图：{}（不透明度 {:.2}，{}，铺到 {}）",
+            bg.image.display(),
+            bg.opacity,
+            bg.fit.as_str(),
+            bg.scope.as_str()
+        ),
+        None => tracing::debug!("当前主题没有背景图"),
+    }
+    chosen.0
 }
 
 #[cfg(test)]
@@ -683,6 +940,222 @@ mod tests {
         assert_eq!(resolved.palette(true).bg_main, 0x000000);
         assert!(!resolved.palette(false).is_dark);
         assert!(resolved.palette(true).is_dark);
+    }
+
+    /// 背景图的相对路径要按主题文件所在目录解析 —— 写 `paper.png`
+    /// 的用户指的是和主题 json 放在一起的那张。
+    #[test]
+    fn background_relative_path_is_resolved_against_theme_dir() {
+        let file: ThemeFile = serde_json::from_str(
+            r##"{
+                "name": "带图",
+                "light": { "background": { "image": "paper.png" } }
+            }"##,
+        )
+        .expect("应该能解析");
+        let base = std::path::Path::new("/home/someone/.zex/themes");
+        let resolved = resolve_in(&file, Some(base));
+        let bg = resolved.background(false).expect("应该解析出背景");
+        assert_eq!(bg.image, base.join("paper.png"));
+        // 没写 opacity / fit 时给默认值
+        assert!((bg.opacity - DEFAULT_BG_OPACITY).abs() < f32::EPSILON);
+        assert_eq!(bg.fit, BgFit::Cover);
+        // 只配了 light，dark 不该跟着一起有
+        assert!(resolved.background(true).is_none());
+    }
+
+    /// 绝对路径原样保留，不往主题目录上拼。
+    #[test]
+    fn background_absolute_path_is_left_alone() {
+        let file: ThemeFile = serde_json::from_str(
+            r##"{ "name": "绝对", "light": { "background": { "image": "/usr/share/bg.png" } } }"##,
+        )
+        .expect("应该能解析");
+        let resolved = resolve_in(&file, Some(std::path::Path::new("/tmp")));
+        let bg = resolved.background(false).expect("应该解析出背景");
+        assert_eq!(bg.image, std::path::Path::new("/usr/share/bg.png"));
+    }
+
+    /// 深浅可以各配一张：深色主题配浅色照片会把正文压灰。
+    #[test]
+    fn light_and_dark_can_have_different_backgrounds() {
+        let file: ThemeFile = serde_json::from_str(
+            r##"{
+                "name": "两张",
+                "light": { "background": { "image": "day.jpg", "opacity": 0.3 } },
+                "dark":  { "background": { "image": "night.jpg", "opacity": 0.7 } }
+            }"##,
+        )
+        .expect("应该能解析");
+        let resolved = resolve_in(&file, None);
+        assert_eq!(
+            resolved.background(false).unwrap().image,
+            std::path::PathBuf::from("day.jpg")
+        );
+        assert_eq!(
+            resolved.background(true).unwrap().image,
+            std::path::PathBuf::from("night.jpg")
+        );
+        assert!((resolved.background(false).unwrap().opacity - 0.3).abs() < 1e-6);
+        assert!((resolved.background(true).unwrap().opacity - 0.7).abs() < 1e-6);
+    }
+
+    /// opacity 越界要夹回来，不是拒绝整个主题：用户手写成 1.5 只是想"更明显"。
+    #[test]
+    fn background_opacity_is_clamped() {
+        for (raw, want) in [("1.5", 1.0), ("-0.2", 0.0), ("0.4", 0.4)] {
+            let json = format!(
+                r#"{{ "name": "夹取", "light": {{ "background": {{ "image": "a.png", "opacity": {raw} }} }} }}"#
+            );
+            let file: ThemeFile = serde_json::from_str(&json).expect("应该能解析");
+            let bg = resolve_in(&file, None)
+                .background(false)
+                .expect("应该有背景");
+            assert!(
+                (bg.opacity - want).abs() < 1e-6,
+                "opacity {raw} 应该夹到 {want}，实际 {}",
+                bg.opacity
+            );
+        }
+    }
+
+    /// 只写了 `background` 段却没给 image：当作没配背景，不算错误。
+    #[test]
+    fn background_without_image_is_ignored() {
+        let file: ThemeFile = serde_json::from_str(
+            r##"{ "name": "空段", "light": { "background": { "opacity": 0.4 } } }"##,
+        )
+        .expect("应该能解析");
+        let resolved = resolve_in(&file, None);
+        assert!(resolved.background(false).is_none());
+        assert!(resolved.problems.is_empty(), "缺 image 不是错误");
+    }
+
+    /// fit 写错只影响这一项，主题其余部分照常生效。
+    #[test]
+    fn unknown_fit_falls_back_and_reports() {
+        let file: ThemeFile = serde_json::from_str(
+            r##"{ "name": "铺法写错", "light": { "background": { "image": "a.png", "fit": "拉伸" } } }"##,
+        )
+        .expect("应该能解析");
+        let resolved = resolve_in(&file, None);
+        assert_eq!(resolved.background(false).unwrap().fit, BgFit::Cover);
+        assert_eq!(resolved.problems.len(), 1);
+        assert!(resolved.problems[0].contains("fit"));
+    }
+
+    #[test]
+    fn bg_fit_parses_both_names() {
+        assert_eq!(BgFit::parse("cover"), Some(BgFit::Cover));
+        assert_eq!(BgFit::parse("  CONTAIN "), Some(BgFit::Contain));
+        assert_eq!(BgFit::parse("tile"), None, "平铺做不到，不能假装认");
+        assert_eq!(BgFit::parse(""), None);
+        // 写出去的名字要能再读回来
+        for f in [BgFit::Cover, BgFit::Contain] {
+            assert_eq!(BgFit::parse(f.as_str()), Some(f));
+        }
+    }
+
+    /// 不写 scope 就只铺主区域：侧栏保持原色是保守的默认——
+    /// 一旦透明的默认值改错，所有老主题的观感都会跟着变。
+    #[test]
+    fn background_scope_defaults_to_main() {
+        let file: ThemeFile = serde_json::from_str(
+            r##"{ "name": "默认", "light": { "background": { "image": "a.png" } } }"##,
+        )
+        .expect("应该能解析");
+        let bg = resolve_in(&file, None)
+            .background(false)
+            .expect("应该有背景");
+        assert_eq!(bg.scope, BgScope::Main);
+        assert!(!bg.scope.covers_sidebar());
+    }
+
+    #[test]
+    fn background_scope_sidebar_is_recognized() {
+        let file: ThemeFile = serde_json::from_str(
+            r##"{ "name": "铺侧栏", "light": { "background": { "image": "a.png", "scope": "sidebar" } } }"##,
+        )
+        .expect("应该能解析");
+        let bg = resolve_in(&file, None)
+            .background(false)
+            .expect("应该有背景");
+        assert_eq!(bg.scope, BgScope::Sidebar);
+        assert!(bg.scope.covers_sidebar());
+    }
+
+    /// scope 写错不影响背景本身：图还是要铺的，只是退回只铺主区域。
+    #[test]
+    fn unknown_scope_falls_back_to_main_and_reports() {
+        let file: ThemeFile = serde_json::from_str(
+            r##"{ "name": "写错", "light": { "background": { "image": "a.png", "scope": "everything" } } }"##,
+        )
+        .expect("应该能解析");
+        let resolved = resolve_in(&file, None);
+        assert_eq!(resolved.background(false).unwrap().scope, BgScope::Main);
+        assert_eq!(resolved.problems.len(), 1);
+        assert!(resolved.problems[0].contains("scope"));
+    }
+
+    #[test]
+    fn bg_scope_round_trips() {
+        for s in [BgScope::Main, BgScope::Sidebar] {
+            assert_eq!(BgScope::parse(s.as_str()), Some(s));
+        }
+        assert_eq!(BgScope::parse("  SIDEBAR "), Some(BgScope::Sidebar));
+        assert_eq!(BgScope::parse("full"), None, "没实现的范围不能假装认");
+    }
+
+    /// 没配背景时界面是纯色，`background()` 给 `None` 而不是某种空结构。
+    #[test]
+    fn no_background_configured_means_none() {
+        let file: ThemeFile = serde_json::from_str(r##"{ "name": "纯色" }"##).expect("应该能解析");
+        let resolved = resolve_in(&file, None);
+        assert!(resolved.background(false).is_none());
+        assert!(resolved.background(true).is_none());
+    }
+
+    /// 背景图路径写错时要在设置页里看得见 —— 否则用户只会觉得
+    /// "我明明配了，怎么没反应"。
+    #[test]
+    fn missing_background_file_is_reported() {
+        let dir = std::env::temp_dir().join(format!("zex-bg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        std::fs::write(
+            dir.join("t.json"),
+            r##"{ "name": "缺图", "light": { "background": { "image": "nope.png" } } }"##,
+        )
+        .expect("写文件");
+
+        let (themes, problems) = load_dir(&dir);
+        assert_eq!(themes.len(), 1, "主题本身还是要加载的");
+        assert!(
+            problems.iter().any(|p| p.contains("nope.png")),
+            "缺文件要报出来，实际：{problems:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 文件存在时不该误报。
+    #[test]
+    fn existing_background_file_is_not_reported() {
+        let dir = std::env::temp_dir().join(format!("zex-bg-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        std::fs::write(dir.join("here.png"), b"fake").expect("写文件");
+        std::fs::write(
+            dir.join("t.json"),
+            r##"{ "name": "有图", "light": { "background": { "image": "here.png" } } }"##,
+        )
+        .expect("写文件");
+
+        let (themes, problems) = load_dir(&dir);
+        assert_eq!(themes.len(), 1);
+        assert!(problems.is_empty(), "文件在，不该报警：{problems:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

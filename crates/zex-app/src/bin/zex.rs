@@ -37,7 +37,7 @@ use gpui_kit::*;
 
 use tokio::sync::mpsc;
 use zex_agent::ApprovalBroker;
-use zex_app::theme::palette;
+use zex_app::theme::{self, palette};
 use zex_core::{ApprovalId, ApprovalRequest, CoreEvent, RememberScope, UiCommand, Usage};
 
 /// 界面快捷键动作。
@@ -6113,6 +6113,45 @@ impl ChatView {
         }
     }
 
+    /// 主题里配了背景图就把它load进来。
+    ///
+    /// 复用消息图片那套缓存（`shown_images`）：key 就是图片的绝对路径，
+    /// 用户消息里恰好贴了同一张图时能共用一次解码。`ensure_image` 自带
+    /// "已在表里就跳过"，所以每帧调用是便宜的，加载中/失败也不会反复重试。
+    fn sync_theme_bg(&mut self, cx: &mut Context<Self>) {
+        let Some(spec) = theme::background() else {
+            return;
+        };
+        let key = spec.image.to_string_lossy().to_string();
+        self.ensure_image(&key, cx);
+    }
+
+    /// 主区域背景图那一层。没配、还没加载完、加载失败都返回 `None`，
+    /// 界面退回纯色 —— 一张图缺失不该让整个背景空掉。
+    fn render_theme_bg(&self) -> Option<AnyElement> {
+        let spec = theme::background()?;
+        let key = spec.image.to_string_lossy().to_string();
+        let img = match self.shown_images.get(&key) {
+            Some(ShownImage::Ready(img)) => img.clone(),
+            _ => return None,
+        };
+        let fit = match spec.fit {
+            theme::BgFit::Cover => gpui::ObjectFit::Cover,
+            theme::BgFit::Contain => gpui::ObjectFit::Contain,
+        };
+        Some(
+            gpui::img(gpui::ImageSource::Image(img))
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(fit)
+                // 半透明压在主区域底色之上：正文是直接画在底色上的，
+                // 图不降透明度会把字压得看不清
+                .opacity(spec.opacity)
+                .into_any_element(),
+        )
+    }
+
     /// 按滚轮方向缩放弹窗里的图。返回是否真的变了。
     ///
     /// 捕获路径和冒泡路径共用这一份，免得两边方向相反。
@@ -11924,7 +11963,14 @@ impl ChatView {
             // 不裁剪的滚动区看起来是"列表到这里就结束了"，用户不会想到
             // 还能往下滚 —— 遮罩把最后一行"切"出一个软边，箭头明说还有。
             // 点它直接滚到底，省得用户一点点蹭。
-            let bg: gpui::Hsla = rgb(palette().bg_sidebar).into();
+            // 侧栏透明时遮罩也要半透明：实色渐变会在背景图上糊出一块
+            // 与周围不同的色斑，比不做渐隐更显眼
+            let solid: gpui::Hsla = rgb(palette().bg_sidebar).into();
+            let bg = if theme::background().is_some_and(|b| b.scope.covers_sidebar()) {
+                solid.alpha(0.82)
+            } else {
+                solid
+            };
             wrap = wrap.child(
                 div()
                     .absolute()
@@ -12082,12 +12128,23 @@ impl ChatView {
             list = list.child(row);
         }
 
+        // 背景图铺到侧栏时，这里不能再有底色：不透明的一层会把图挡在外面。
+        // 边界线保留 —— 侧栏和主区域之间还是需要一条分界，否则两块内容
+        // 会糊成一片
+        let sidebar_transparent = theme::background().is_some_and(|b| b.scope.covers_sidebar());
+
         div()
             .w(px(240.0))
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(palette().bg_sidebar))
+            .bg(if sidebar_transparent {
+                // 用一个透明色而不是 `transparent_black()`：后者是 `Hsla`，
+                // 和 `rgb()` 的 `Rgba` 拼不成同一个类型
+                rgb(palette().bg_sidebar).alpha(0.0)
+            } else {
+                rgb(palette().bg_sidebar)
+            })
             .border_r_1()
             .border_color(rgb(palette().border))
             // 品牌挪到标题栏了，这里直接从"新建会话"开始
@@ -13357,6 +13414,15 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 历史回放里的图片没有事件可挂钩子，渲染前补一次
         self.sync_images(cx);
+        // 主题换了背景图的话，在这一帧把它读进来
+        self.sync_theme_bg(cx);
+        // 背景层挂在哪一层由 `scope` 决定：
+        // - `main`：挂在主区域内部，侧栏保持自己的底色
+        // - `sidebar`：挂到侧栏和主区域的共同容器 `body` 上，侧栏底色转透明
+        // 挂在 `root` 上会让背景跑到标题栏下面去 —— root 是竖排（标题栏 + 内容）
+        let bg_scope = theme::background().map(|b| b.scope);
+        let bg_in_body = bg_scope.is_some_and(|s| s.covers_sidebar());
+        let mut theme_bg = self.render_theme_bg();
 
         // ─── 消息流 ───
         // 交给组件库的虚拟列表：它用 FollowMode::Tail 贴住最新内容，
@@ -13378,7 +13444,9 @@ impl Render for ChatView {
         .jump_button(false)
         .flex_1()
         .min_h(px(0.0))
-        .bg(rgb(palette().bg_main));
+        // 底色交给外层的 `main`：这里再铺一层不透明的，
+        // 主题背景图就被整个盖住了
+        .bg(gpui::transparent_black());
 
         // 左侧定位刻度 + 消息流。
         //
@@ -13563,7 +13631,24 @@ impl Render for ChatView {
             .text_color(rgb(palette().text))
             .child(self.render_titlebar(window, cx))
             .child({
-                let mut main = div().flex_1().min_w(px(0.0)).h_full().flex().flex_col();
+                let mut main = div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    // 背景图是绝对定位的，得有个定位参照
+                    .relative();
+                // 背景层挂在 `body` 上时，这里不能再铺底色 —— 不透明的
+                // 一层会把背景图整个盖住
+                if !bg_in_body {
+                    // 兜底底色：没配背景图、或图还没加载完时看到的就是它
+                    main = main.bg(rgb(palette().bg_main));
+                    // 插在最前面 = 画在最底层，消息流和输入框都压在它上面
+                    if let Some(bg) = theme_bg.take() {
+                        main = main.child(bg);
+                    }
+                }
                 if let Some(tab) = self.settings {
                     // 设置页盖住主区：它是个"离开对话"的动作，
                     // 和消息流并排没意义
@@ -13599,12 +13684,15 @@ impl Render for ChatView {
                         main = main.child(div().w_full().flex().justify_center().child(bottom));
                     }
                 }
-                let mut body = div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .flex()
-                    .child(self.render_sidebar(cx))
-                    .child(main);
+                let mut body = div().flex_1().min_h(px(0.0)).flex().relative();
+                if bg_in_body {
+                    // 侧栏和主区域共用同一张图：各画一遍会在边界处错位
+                    body = body.bg(rgb(palette().bg_main));
+                    if let Some(bg) = theme_bg.take() {
+                        body = body.child(bg);
+                    }
+                }
+                let mut body = body.child(self.render_sidebar(cx)).child(main);
                 // 面板是横排里的第三列。挂在 root 上会跑到标题栏下面去 ——
                 // root 现在是竖排（标题栏 + 内容），面板会被当成第二行
                 if self.right_panel.is_some() {
