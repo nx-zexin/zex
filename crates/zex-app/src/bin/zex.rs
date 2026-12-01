@@ -14843,6 +14843,10 @@ fn launch(cfg: zex_app::config::ResolvedConfig, cx: &mut gpui::App) {
             traffic_light_position: Some(point(px(14.0), px(12.0))),
         }),
         window_decorations: Some(WindowDecorations::Client),
+        // 窗口自身底色透明。Opaque（默认值）会让合成器先铺一层不透明底，
+        // 于是主题里那些半透明的面板、背景图透出来的就是它，看着发黑。
+        // 透明之后由我们自己的 div 决定画什么。
+        window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
     let (handle, view) = match gpui_kit::open_window(options, cx, |window, cx| {

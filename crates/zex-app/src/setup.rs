@@ -58,6 +58,8 @@ pub fn open_window(reason: SetupReason, cx: &mut App, on_ready: OnReady) {
             traffic_light_position: Some(gpui::point(px(14.0), px(12.0))),
         }),
         window_decorations: Some(gpui::WindowDecorations::Client),
+        // 同主窗口：不透明底会让半透明面板看着发黑
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
 
