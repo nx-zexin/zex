@@ -8,3 +8,5 @@
 *.db-wal
 __pycache__/
 *.pyc
+assets/icon/gen/
+assets/icon/ref-z.png

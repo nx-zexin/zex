@@ -3694,9 +3694,11 @@ fn end_reason_text(reason: &zex_core::EndReason, steps: u32, elapsed_ms: u64) ->
 
 /// 窗口/任务栏图标。
 ///
-/// 图标是 `assets/icon/zex.svg` 那一套（Z 与 X 共用一条对角：Z 的三笔在上层，
-/// X 的另一条腿压在下面，交叉处橙色压过去）。这里嵌 256px 的 PNG：
-/// 任务栏最大也就显示到 128，再大只是白占内存。
+/// 图标是一条折成 Z 的丝带（青蓝紫渐变，透明底），素材在 `assets/icon/`。
+/// 这里嵌 256px 的 PNG：任务栏最大也就显示到 128，再大只是白占内存。
+///
+/// 16/24/32px 那三档同为新版缩放：任务栏取的就是这几档，两套图标
+/// 并存会让窗口和任务栏显示不同的标志。
 ///
 /// 解不出来就返回 `None` —— 少个图标不该让应用起不来。
 fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
