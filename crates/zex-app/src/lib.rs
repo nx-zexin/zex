@@ -14,6 +14,7 @@
 pub mod config;
 pub mod ext_logs;
 pub mod ext_tools;
+pub mod profile_tools;
 /// 把脚本 API 的 `.d.ts` 生成到技能目录，模型写扩展前查的就是它。
 pub mod ext_typings;
 pub mod log_file;
@@ -777,6 +778,7 @@ pub fn spawn_core(
     tools.push(Arc::new(ext_tools::ExtensionLogs));
     tools.push(Arc::new(ext_tools::ExtensionInstall));
     tools.push(Arc::new(ext_tools::ExtensionUninstall));
+    tools.push(Arc::new(profile_tools::UpdateUserProfile));
     registry.install(
         cfg.clone(),
         tools.clone(),
@@ -867,6 +869,16 @@ pub fn spawn_core(
                                 // 不会漏到同一会话的下一个任务上
                                 task_cfg.scope = scope;
                                 task_cfg.automation = automation;
+                                // 用户画像可能被 `update_user_profile` 工具
+                                // 在上一轮改过。不在这里刷新，模型刚记下的
+                                // 偏好要等重启才生效 —— "动态调整"就落空了。
+                                // 读不到（文件不存在/损坏）就沿用启动时的值，
+                                // 不能因为配置有问题就把画像清空。
+                                if let Some(file_cfg) = crate::config::read_file_config() {
+                                    task_cfg.user_profile = file_cfg
+                                        .user_profile
+                                        .filter(|p| !p.trim().is_empty());
+                                }
                                 if let Some(t) = thinking {
                                     task_cfg.thinking = t;
                                 }
