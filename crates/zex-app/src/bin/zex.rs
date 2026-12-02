@@ -8330,6 +8330,17 @@ impl ChatView {
                         }
                         // 人格页用已存的值填一遍：空框会让人以为"存丢了"
                         if t == SettingsTab::Persona {
+                            // 模型可能刚用 update_user_profile 改过磁盘上的画像，
+                            // 而 this.config 是启动时的内存副本 —— 不重读就会显示
+                            // 旧值，用户会以为"根本没记住"。这里以磁盘为准。
+                            if let Some(on_disk) = zex_app::read_file_config() {
+                                if on_disk.user_profile.is_some() {
+                                    this.config.user_profile = on_disk.user_profile;
+                                }
+                                if on_disk.persona.is_some() {
+                                    this.config.persona = on_disk.persona;
+                                }
+                            }
                             let saved = this.config.persona.clone().unwrap_or_default();
                             this.persona_name
                                 .update(cx, |st, cx| st.set_value(saved.name.clone(), window, cx));

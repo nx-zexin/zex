@@ -133,6 +133,14 @@ impl UpdateUserProfile {
 impl Tool for UpdateUserProfile {
     const NAME: &'static str = "update_user_profile";
     const RISK: Risk = Risk::Reversible;
+    // 这条 hint 解决的是最实际的失效模式：模型在提示词里读到「关于用户」
+    // 那一段，就以为自己已经"知道了"，于是只在回复里复述一遍了事。
+    // 必须点明那只是只读快照，不落盘下一轮就没了。
+    const HINT: Option<&'static str> = Some(
+        "用户说「记住」「更新我的信息」「以后都……」，或你观察到他的长期偏好时，\
+         必须调用它真正写盘 —— 提示词里的「关于用户」只是一份只读快照，\
+         你只在回复里复述一遍等于没记，下一轮就不存在了。",
+    );
     type Args = UpdateArgs;
 
     fn description() -> &'static str {
@@ -166,6 +174,36 @@ impl Tool for UpdateUserProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `HINT` 必须存在。
+    ///
+    /// 没有它，工具只出现在 function-calling 的 schema 里，进不了系统提示
+    /// 的「## 工具」段 —— 实测模型会把"我在提示词里看到画像"当成"我已经记住"，
+    /// 只在回复里复述一遍，压根不调这个工具。
+    #[test]
+    fn hint_tells_model_that_prompt_copy_is_readonly() {
+        use zex_core::tool::ErasedTool;
+        let spec = UpdateUserProfile.spec();
+        let hint = spec.hint.expect("update_user_profile 必须带 hint");
+        assert!(
+            hint.contains("只读快照"),
+            "必须点明提示词里的画像是快照：{hint}"
+        );
+        assert!(hint.contains("写盘"), "必须要求真正落盘：{hint}");
+    }
+
+    /// hint 要真的出现在拼好的系统提示里。
+    ///
+    /// `HINT` 有值不等于进了提示词：`tool_rules` 只收集实际注册的工具，
+    /// 中间任何一环断了，模型都看不到这行引导 —— 而它恰恰是"该调用"的关键。
+    #[test]
+    fn hint_reaches_system_prompt() {
+        use zex_core::tool::ErasedTool;
+        let specs = vec![UpdateUserProfile.spec()];
+        let rules = zex_agent::prompt::tool_rules(&specs);
+        assert!(rules.contains("update_user_profile"), "{rules}");
+        assert!(rules.contains("只读快照"), "引导文案应进提示词：{rules}");
+    }
 
     /// 单条超长要拒绝，不是截断。
     ///
