@@ -47,8 +47,19 @@ const MAX_TOTAL_CHARS: usize = 3000;
 /// `update_user_profile` 的参数。
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct UpdateArgs {
-    /// 要记下的内容。一到三句，写观察到的**稳定事实或偏好**。
+    /// 要记下的内容。
+    ///
+    /// - `replace = false`（默认）：这是**新增**的一条，一到三句。
+    /// - `replace = true`：这是**完整的新画像**，会整体覆盖旧内容。
     pub content: String,
+
+    /// 整体替换现有画像，而不是追加。
+    ///
+    /// 用在用户**纠正**旧信息的时候。只追加的话，"全栈开发"和
+    /// "70 人公司小股东"会同时留在画像里，模型下一轮就会两边都信，
+    /// 越记越乱。纠正必须覆盖。
+    #[serde(default)]
+    pub replace: bool,
 }
 
 /// 让模型把观察到的用户偏好写进画像。
@@ -81,9 +92,21 @@ impl UpdateUserProfile {
     ///
     /// 抽成纯函数是为了能测：真正的写盘会碰到用户的 `config.json`，
     /// 测试里不能干那种事。
-    fn merge(existing: &str, content: &str) -> Result<(String, bool)> {
+    fn merge(existing: &str, content: &str, replace: bool) -> Result<(String, bool)> {
         let content = Self::validate(content)?;
         let existing = existing.trim_end();
+
+        // 整体替换：纠正过时信息的唯一正确做法。"补充"改不掉"说错"。
+        if replace {
+            let total = content.chars().count();
+            if total > MAX_TOTAL_CHARS {
+                return Err(Error::BadArgs {
+                    tool: Self::NAME.into(),
+                    message: format!("新画像 {total} 字，超过 {MAX_TOTAL_CHARS} 字上限，精简一下"),
+                });
+            }
+            return Ok((content.to_string(), content != existing));
+        }
 
         // 已经记过就别重复。用包含判断而不是精确相等：模型换个措辞重述
         // 同一件事是常态，逐字比对挡不住
@@ -115,10 +138,10 @@ impl UpdateUserProfile {
     ///
     /// 返回全文而不是只说"成功了"：模型看不到当前画像（没有读的工具），
     /// 只能靠这个返回值判断有没有重复、要不要补充。
-    fn append(content: &str) -> Result<(String, bool)> {
+    fn append(content: &str, replace: bool) -> Result<(String, bool)> {
         let mut cfg = crate::config::read_file_config().unwrap_or_default();
         let existing = cfg.user_profile.clone().unwrap_or_default();
-        let (merged, changed) = Self::merge(&existing, content)?;
+        let (merged, changed) = Self::merge(&existing, content, replace)?;
         if changed {
             cfg.user_profile = Some(merged.clone());
             crate::config::save_file_config(&cfg)?;
@@ -139,7 +162,8 @@ impl Tool for UpdateUserProfile {
     const HINT: Option<&'static str> = Some(
         "用户说「记住」「更新我的信息」「以后都……」，或你观察到他的长期偏好时，\
          必须调用它真正写盘 —— 提示词里的「关于用户」只是一份只读快照，\
-         你只在回复里复述一遍等于没记，下一轮就不存在了。",
+         你只在回复里复述一遍等于没记，下一轮就不存在了；\
+         若是纠正旧信息，用 replace 覆盖，别追加出两条互相矛盾的记录。",
     );
     type Args = UpdateArgs;
 
@@ -148,16 +172,26 @@ impl Tool for UpdateUserProfile {
          写稳定的东西：称呼习惯、技术栈、表达偏好、反复纠正过你的地方。\
          不要写一次性的任务要求（「这次用中文」），不要写推测（「他可能不熟悉 Rust」），\
          更不要写敏感信息（姓名全称、公司、密码、密钥、身份证、住址、电话）。\
-         内容会追加到现有画像后面，已经在里面的不会重复添加。\
+         两种写法：**补充**新信息用默认的追加（已在里面的不会重复添加）；\
+         用户**纠正**了旧信息（「不对，我是小股东」「改成 70 人」）时必须用\
+         replace 写完整的新画像 —— 只追加改不掉说错的，两条矛盾的记录\
+         会一起留在提示词里。你在「关于用户」段能看到当前画像，照着改就行。\
          写入后**下一轮对话生效**（内核每轮任务会重新读一次画像），\
          当前这轮用的还是旧画像。"
     }
 
     async fn call(&self, _cx: &dyn ToolCtx, args: UpdateArgs) -> Result<ToolOutput> {
-        let (profile, changed) = Self::append(&args.content)?;
-        let content = if changed {
+        let (profile, changed) = Self::append(&args.content, args.replace)?;
+        let content = if !changed && args.replace {
+            format!("新画像与现有内容一致，没有改动。当前内容：\n---\n{profile}\n---")
+        } else if changed && args.replace {
             format!(
-                "已记入画像（下一轮对话生效）。当前完整内容：\n---\n{profile}\n---\n\
+                "已**整体替换**画像（旧内容已丢弃，下一轮对话生效）。当前内容：\n---\n{profile}\n---\n\
+                 用户可以在「设置 → 人格 → 关于你」里查看和修改。"
+            )
+        } else if changed {
+            format!(
+                "已追加到画像（下一轮对话生效）。当前完整内容：\n---\n{profile}\n---\n\
                  用户可以在「设置 → 人格 → 关于你」里查看和修改。"
             )
         } else {
@@ -212,22 +246,22 @@ mod tests {
     #[test]
     fn oversized_entry_is_rejected_not_truncated() {
         let long = "字".repeat(MAX_ENTRY_CHARS + 1);
-        let err = UpdateUserProfile::merge("", &long).unwrap_err();
+        let err = UpdateUserProfile::merge("", &long, false).unwrap_err();
         assert!(format!("{err}").contains("字上限"), "应提示长度上限");
     }
 
     /// 空白内容不算一条 —— 否则模型可以靠追加换行把画像撑长。
     #[test]
     fn blank_entry_is_rejected() {
-        assert!(UpdateUserProfile::merge("", "   ").is_err());
-        assert!(UpdateUserProfile::merge("", "\n\n").is_err());
+        assert!(UpdateUserProfile::merge("", "   ", false).is_err());
+        assert!(UpdateUserProfile::merge("", "\n\n", false).is_err());
     }
 
     /// 边界值本身要能通过（400 字不拦，401 字拦）。
     #[test]
     fn boundary_length_is_allowed() {
         let exact = "字".repeat(MAX_ENTRY_CHARS);
-        let (merged, changed) = UpdateUserProfile::merge("", &exact).unwrap();
+        let (merged, changed) = UpdateUserProfile::merge("", &exact, false).unwrap();
         assert!(changed);
         assert_eq!(merged.chars().count(), MAX_ENTRY_CHARS);
     }
@@ -235,7 +269,7 @@ mod tests {
     /// 新的一条另起一行，不跟旧的粘成一坨。
     #[test]
     fn entries_are_joined_by_newline() {
-        let (merged, changed) = UpdateUserProfile::merge("偏好 Rust\n", "回复要简洁").unwrap();
+        let (merged, changed) = UpdateUserProfile::merge("偏好 Rust\n", "回复要简洁", false).unwrap();
         assert!(changed);
         assert_eq!(merged, "偏好 Rust\n回复要简洁");
     }
@@ -244,9 +278,30 @@ mod tests {
     #[test]
     fn duplicate_entry_is_skipped() {
         let existing = "偏好 Rust\n回复要简洁";
-        let (merged, changed) = UpdateUserProfile::merge(existing, "回复要简洁").unwrap();
+        let (merged, changed) = UpdateUserProfile::merge(existing, "回复要简洁", false).unwrap();
         assert!(!changed, "重复内容不该标记为已修改");
         assert_eq!(merged, existing);
+    }
+
+    /// `replace` 必须整体覆盖，不能留下旧内容。
+    ///
+    /// 这是纠正错误信息的唯一手段：只追加的话，"负责具体事务"和
+    /// "不负责具体事务"会同时躺在提示词里，模型只能二选一地信。
+    #[test]
+    fn replace_overwrites_instead_of_appending() {
+        let (merged, changed) =
+            UpdateUserProfile::merge("旧：全栈开发\n旧：10 人公司", "新：70 人公司，小股东", true)
+                .unwrap();
+        assert!(changed);
+        assert_eq!(merged, "新：70 人公司，小股东");
+        assert!(!merged.contains("全栈开发"), "旧内容必须消失");
+    }
+
+    /// 替换成完全相同的内容不算改动，不该白写一次盘。
+    #[test]
+    fn replace_with_identical_content_is_noop() {
+        let (_, changed) = UpdateUserProfile::merge("同一份画像", "同一份画像", true).unwrap();
+        assert!(!changed);
     }
 
     /// 总量超限要拦下。这条防的是"每次加一点点"的慢性膨胀。
@@ -258,7 +313,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(existing.chars().count() > MAX_TOTAL_CHARS);
-        let err = UpdateUserProfile::merge(&existing, "还想再加一条").unwrap_err();
+        let err = UpdateUserProfile::merge(&existing, "还想再加一条", false).unwrap_err();
         assert!(format!("{err}").contains("上限"), "应提示总量上限");
     }
 }
