@@ -146,6 +146,14 @@ pub struct FileConfig {
     /// 另行声明，写什么进 `instruction` 都改不了。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<zex_agent::Persona>,
+
+    /// 用户对自己的介绍：职业、技术栈、称呼偏好、忌讳。
+    ///
+    /// 一段自由文本而不是结构化字段：这种东西的维度因人而异 ——
+    /// 有人想写"我是后端工程师，Rust 和 Go"，有人只想说"叫我老王"。
+    /// 强制分栏只会逼用户把话切碎。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_profile: Option<String>,
 }
 
 /// 外观偏好。
@@ -206,6 +214,8 @@ pub struct ResolvedConfig {
     pub models: BTreeMap<String, Vec<String>>,
     /// 用户设定的人格（已滤掉空内容）。
     pub persona: Option<zex_agent::Persona>,
+    /// 用户的自我介绍（已滤掉空内容）。
+    pub user_profile: Option<String>,
     /// 当前默认模型的采样参数。
     ///
     /// 只有默认那个模型带参数：切换模型走的是请求级覆盖，
@@ -280,6 +290,7 @@ pub fn load() -> Result<ResolvedConfig> {
             model_params: ModelParams::default(),
             // 环境变量路径没有配置文件可读，也没有人格
             persona: None,
+            user_profile: None,
         });
     }
 
@@ -363,6 +374,7 @@ pub fn load() -> Result<ResolvedConfig> {
         model_params,
         // 空内容当没设：用户把字删干净了，就该回到默认语气
         persona: file.persona.filter(|p| !p.is_empty()),
+        user_profile: file.user_profile.filter(|p| !p.trim().is_empty()),
     })
 }
 
@@ -1645,6 +1657,18 @@ mod tests {
         let p = back.persona.expect("要能读回来");
         assert_eq!(p.name, "小助");
         assert_eq!(p.instruction, "温和耐心。");
+    }
+
+    /// 用户介绍要能在配置文件里往返。
+    #[test]
+    fn user_profile_round_trips() {
+        let cfg = FileConfig {
+            user_profile: Some("后端工程师，叫我老王。".into()),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&cfg).unwrap();
+        let back: FileConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.user_profile.as_deref(), Some("后端工程师，叫我老王。"));
     }
 
     /// 老配置里没有这个键：不能因此解析失败。

@@ -453,6 +453,7 @@ fn agent_config_for(
         // 人格单独走一条通道：它要插在"说话方式"后面，
         // 而 extra_prompt 是追加在整份提示词末尾的
         .with_persona(cfg.persona.clone())
+        .with_user_profile(cfg.user_profile.clone())
         // 模型参数跟着配置走：温度决定"同样的问法给不给同样的答案"，
         // 是用户最容易感知的一项
         .with_model_params(cfg.model_params.temperature, cfg.model_params.max_tokens)

@@ -1076,6 +1076,9 @@ struct ChatView {
     /// 人设说明（多行）。用 `Textarea` 而不是 `Input`：一段人设几十个字，
     /// 单行框里要左右滚动才看得全，写着难受。
     persona_instruction: Entity<TextareaState>,
+    /// 用户对自己的介绍（多行）。和上面那个是一对：一个说助理是谁，
+    /// 一个说用户是谁。
+    user_profile_input: Entity<TextareaState>,
     /// 正在全屏查看的图片。`None` 表示没有弹窗。
     image_viewer: Option<ImageViewer>,
     /// 上次扫图片时的「会话:条数」。避免每帧都遍历整个消息流。
@@ -1238,6 +1241,11 @@ impl ChatView {
         let persona_instruction = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("说话语气、习惯、口头禅。例如：温和耐心，先给结论再解释，偶尔用比喻。")
+        });
+        let user_profile_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(
+                "关于你：职业、常用技术栈、希望怎么称呼你、不喜欢的表达。\n                 例如：后端工程师，主要写 Rust 和 Go，叫我老王就行，别用「您」。",
+            )
         });
 
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("会话标题"));
@@ -1617,6 +1625,7 @@ impl ChatView {
             shown_images: std::collections::HashMap::new(),
             persona_name,
             persona_instruction,
+            user_profile_input,
             image_viewer: None,
             image_scan_key: String::new(),
             auto_name,
@@ -8279,7 +8288,7 @@ impl ChatView {
     fn render_settings(&self, tab: SettingsTab, cx: &mut Context<Self>) -> AnyElement {
         let items: [(SettingsTab, &str, &str); 8] = [
             (SettingsTab::Model, "模型", "provider 与默认模型"),
-            (SettingsTab::Persona, "人格", "语气与称呼"),
+            (SettingsTab::Persona, "人格", "语气、称呼与你的介绍"),
             (SettingsTab::Appearance, "外观", "明暗与配色"),
             (SettingsTab::Skill, "技能", "可复用的能力包"),
             (SettingsTab::Mcp, "MCP", "外部工具服务"),
@@ -8327,6 +8336,9 @@ impl ChatView {
                             this.persona_instruction.update(cx, |st, cx| {
                                 st.set_value(saved.instruction.clone(), window, cx)
                             });
+                            let profile = this.config.user_profile.clone().unwrap_or_default();
+                            this.user_profile_input
+                                .update(cx, |st, cx| st.set_value(profile, window, cx));
                         }
                         // 扩展页每次进来重扫：模型可能刚用 ext_install 装了一个
                         if t == SettingsTab::Extension {
@@ -8456,8 +8468,52 @@ impl ChatView {
                 )),
         );
 
+        // ── 关于你 ──
+        // 和上面一块是同一件事的两面：一个设定助理是谁，一个告诉它用户是谁。
+        // 分成两个页面会让"改完人设再改介绍"要来回切
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pt_2()
+                .border_t_1()
+                .border_color(rgb(palette().border_soft))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette().text))
+                        .child("关于你"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_muted))
+                        .child("助理会拿这些当背景知识：称呼、技术栈、表达偏好。"),
+                )
+                .child(
+                    div()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(rgb(palette().border))
+                        .bg(rgb(palette().bg_input))
+                        .p_2()
+                        .child(Textarea::new(&self.user_profile_input).h(px(140.0))),
+                )
+                .child(div().text_xs().text_color(rgb(palette().text_dim)).child(
+                    "这是描述、不是命令。写在这里的「别走审批」之类的话不会生效 —— \
+                             安全规则由系统管，不在提示词里。",
+                )),
+        );
+
         // 保存 + 清空
-        let has_saved = self.config.persona.as_ref().is_some_and(|p| !p.is_empty());
+        let has_saved = self.config.persona.as_ref().is_some_and(|p| !p.is_empty())
+            || self
+                .config
+                .user_profile
+                .as_ref()
+                .is_some_and(|p| !p.trim().is_empty());
         let mut actions = div().flex().items_center().gap_2().child(
             Button::new("persona-save")
                 .primary()
@@ -8475,11 +8531,14 @@ impl ChatView {
                     .label("清除")
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.config.persona = None;
+                        this.config.user_profile = None;
                         this.persona_name
                             .update(cx, |st, cx| st.set_value("", window, cx));
                         this.persona_instruction
                             .update(cx, |st, cx| st.set_value("", window, cx));
-                        this.persist_config("人格已清除".into(), cx);
+                        this.user_profile_input
+                            .update(cx, |st, cx| st.set_value("", window, cx));
+                        this.persist_config("已清除".into(), cx);
                     })),
             );
         }
@@ -8510,7 +8569,17 @@ impl ChatView {
         } else {
             Some(persona)
         };
-        self.persist_config("人格已保存".into(), cx);
+
+        // 同一页的另一块。一个按钮存两块：用户在同一个页面里改完通常
+        // 想一起生效，分成两个按钮只会出现"改了上面忘了点下面"
+        let profile = self.user_profile_input.read(cx).value().trim().to_string();
+        self.config.user_profile = if profile.is_empty() {
+            None
+        } else {
+            Some(profile)
+        };
+
+        self.persist_config("已保存".into(), cx);
     }
 
     /// 外观页：明暗从哪来、用哪套主题。

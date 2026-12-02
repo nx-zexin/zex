@@ -111,6 +111,12 @@ pub struct AgentConfig {
     /// 单独一个字段而不是塞进 `extra_prompt`：位置不一样 —— 人格要跟在
     /// "说话方式"后面，而 `extra_prompt` 是追加在整份提示词末尾的。
     pub persona: Option<Persona>,
+    /// 用户对自己的介绍：职业、技术栈、称呼偏好、忌讳。
+    ///
+    /// 和 [`Self::persona`] 是一对：人格说"助理是谁"，这个说"用户是谁"。
+    /// 位置也不同 —— 它要放在"你在哪里"之后、做事方式之前：模型得先知道
+    /// 在给谁干活，再谈怎么干。
+    pub user_profile: Option<String>,
 }
 
 /// 用户为这个助理设定的性格。
@@ -166,12 +172,19 @@ impl AgentConfig {
             thinking: zex_llm::ThinkingEffort::Off,
             extra_prompt: String::new(),
             persona: None,
+            user_profile: None,
         }
     }
 
     /// 追加一段系统提示（技能清单等）。
     pub fn with_extra_prompt(mut self, extra: impl Into<String>) -> Self {
         self.extra_prompt = extra.into();
+        self
+    }
+
+    /// 设定用户的自我介绍。空内容等于不设。
+    pub fn with_user_profile(mut self, profile: Option<String>) -> Self {
+        self.user_profile = profile.filter(|p| !p.trim().is_empty());
         self
     }
 
@@ -1079,6 +1092,7 @@ impl Agent {
             &self.cfg.cwd,
             self.cfg.automation.as_deref(),
             self.cfg.persona.as_ref(),
+            self.cfg.user_profile.as_deref(),
         );
         // 工具规则跟着实际工具集走，不写在人格里
         system.push_str(&prompt::tool_rules(&specs));
