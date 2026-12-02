@@ -136,6 +136,16 @@ pub struct FileConfig {
     /// 每次启动又自动撑开等于没记住。
     #[serde(default)]
     pub apps_collapsed: bool,
+
+    /// 用户给助理设定的人格。
+    ///
+    /// `None` = 没设过，用默认的语气。空内容（名字和说明都空）在读取时
+    /// 也会被当成没设 —— 用户把字删干净了，界面上就该回到"未设置"。
+    ///
+    /// 只影响提示词里的称呼和语气，不碰权限：能力边界由系统在人格段之后
+    /// 另行声明，写什么进 `instruction` 都改不了。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<zex_agent::Persona>,
 }
 
 /// 外观偏好。
@@ -194,6 +204,8 @@ pub struct ResolvedConfig {
     ///
     /// 供模型菜单做二级展示：一级机构，二级模型。
     pub models: BTreeMap<String, Vec<String>>,
+    /// 用户设定的人格（已滤掉空内容）。
+    pub persona: Option<zex_agent::Persona>,
     /// 当前默认模型的采样参数。
     ///
     /// 只有默认那个模型带参数：切换模型走的是请求级覆盖，
@@ -266,6 +278,8 @@ pub fn load() -> Result<ResolvedConfig> {
             models,
             // 走环境变量配置时没有 provider 条目可查，用默认参数
             model_params: ModelParams::default(),
+            // 环境变量路径没有配置文件可读，也没有人格
+            persona: None,
         });
     }
 
@@ -347,6 +361,8 @@ pub fn load() -> Result<ResolvedConfig> {
         all_providers,
         models,
         model_params,
+        // 空内容当没设：用户把字删干净了，就该回到默认语气
+        persona: file.persona.filter(|p| !p.is_empty()),
     })
 }
 
@@ -1610,6 +1626,40 @@ mod tests {
         // 老配置里没有这个键：不能因此解析失败
         let cfg: FileConfig = serde_json::from_str(r#"{"providers":{}}"#).unwrap();
         assert!(cfg.ext_placements.is_empty());
+    }
+
+    /// 人格要能在配置文件里往返：用户手改 json 加一段，程序得认。
+    #[test]
+    fn persona_round_trips_through_config() {
+        let cfg = FileConfig {
+            persona: Some(zex_agent::Persona {
+                name: "小助".into(),
+                instruction: "温和耐心。".into(),
+            }),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(text.contains("小助"), "应该真的写进 json");
+
+        let back: FileConfig = serde_json::from_str(&text).unwrap();
+        let p = back.persona.expect("要能读回来");
+        assert_eq!(p.name, "小助");
+        assert_eq!(p.instruction, "温和耐心。");
+    }
+
+    /// 老配置里没有这个键：不能因此解析失败。
+    #[test]
+    fn missing_persona_is_fine() {
+        let cfg: FileConfig = serde_json::from_str(r#"{"providers":{}}"#).unwrap();
+        assert!(cfg.persona.is_none());
+    }
+
+    /// 没设人格时不该往 json 里写空键 —— 配置文件越干净越好。
+    #[test]
+    fn no_persona_means_no_key() {
+        let cfg = FileConfig::default();
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(!text.contains("persona"), "没设就不该有这一项：{text}");
     }
 
     #[test]

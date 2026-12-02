@@ -450,6 +450,9 @@ fn agent_config_for(
 ) -> zex_agent::AgentConfig {
     zex_agent::AgentConfig::new(cfg.provider.clone(), cfg.model.clone(), cwd)
         .with_extra_prompt(skills.prompt_section())
+        // 人格单独走一条通道：它要插在"说话方式"后面，
+        // 而 extra_prompt 是追加在整份提示词末尾的
+        .with_persona(cfg.persona.clone())
         // 模型参数跟着配置走：温度决定"同样的问法给不给同样的答案"，
         // 是用户最容易感知的一项
         .with_model_params(cfg.model_params.temperature, cfg.model_params.max_tokens)

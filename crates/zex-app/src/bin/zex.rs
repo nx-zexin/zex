@@ -803,6 +803,8 @@ enum ViewMode {
 /// 设置页的分区。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
+    /// 人格：用户给助理设定的语气与称呼。
+    Persona,
     /// 外观：明暗与主题。
     Appearance,
     /// 模型与 provider。
@@ -1069,6 +1071,11 @@ struct ChatView {
     /// 缓存而不是每帧重读：一张图解码一次就够，重复解码会让滚动掉帧；
     /// 而且远程图片重下一次就是白花流量。
     shown_images: std::collections::HashMap<String, ShownImage>,
+    /// 人格名（单行）。进设置页时用已存的值填一遍。
+    persona_name: Entity<InputState>,
+    /// 人设说明（多行）。用 `Textarea` 而不是 `Input`：一段人设几十个字，
+    /// 单行框里要左右滚动才看得全，写着难受。
+    persona_instruction: Entity<TextareaState>,
     /// 正在全屏查看的图片。`None` 表示没有弹窗。
     image_viewer: Option<ImageViewer>,
     /// 上次扫图片时的「会话:条数」。避免每帧都遍历整个消息流。
@@ -1226,6 +1233,12 @@ impl ChatView {
             cx.new(|cx| InputState::new(window, cx).placeholder("温度 0–2，留空用服务端默认"));
         let pf_max_tokens =
             cx.new(|cx| InputState::new(window, cx).placeholder("最大输出 token，留空用 8192"));
+        let persona_name = cx
+            .new(|cx| InputState::new(window, cx).placeholder("称呼，如「小助」。留空则不提名字"));
+        let persona_instruction = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("说话语气、习惯、口头禅。例如：温和耐心，先给结论再解释，偶尔用比喻。")
+        });
 
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("会话标题"));
         // IM 渠道的框：常驻，进设置页时用已存的值填一遍
@@ -1602,6 +1615,8 @@ impl ChatView {
             automation_selected: None,
             automation_msgs: Vec::new(),
             shown_images: std::collections::HashMap::new(),
+            persona_name,
+            persona_instruction,
             image_viewer: None,
             image_scan_key: String::new(),
             auto_name,
@@ -8262,8 +8277,9 @@ impl ChatView {
 
     /// 设置页：左侧分区导航，右侧内容。
     fn render_settings(&self, tab: SettingsTab, cx: &mut Context<Self>) -> AnyElement {
-        let items: [(SettingsTab, &str, &str); 7] = [
+        let items: [(SettingsTab, &str, &str); 8] = [
             (SettingsTab::Model, "模型", "provider 与默认模型"),
+            (SettingsTab::Persona, "人格", "语气与称呼"),
             (SettingsTab::Appearance, "外观", "明暗与配色"),
             (SettingsTab::Skill, "技能", "可复用的能力包"),
             (SettingsTab::Mcp, "MCP", "外部工具服务"),
@@ -8296,12 +8312,21 @@ impl ChatView {
                 .hover(|s| s.bg(rgb(palette().bg_hover)))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         this.settings = Some(t);
                         // 模型页要用 models.dev 目录：换到这里才开始拉，
                         // 不跟着启动走 —— 绝大多数会话用不上它
                         if t == SettingsTab::Model {
                             this.ensure_catalog(cx);
+                        }
+                        // 人格页用已存的值填一遍：空框会让人以为"存丢了"
+                        if t == SettingsTab::Persona {
+                            let saved = this.config.persona.clone().unwrap_or_default();
+                            this.persona_name
+                                .update(cx, |st, cx| st.set_value(saved.name.clone(), window, cx));
+                            this.persona_instruction.update(cx, |st, cx| {
+                                st.set_value(saved.instruction.clone(), window, cx)
+                            });
                         }
                         // 扩展页每次进来重扫：模型可能刚用 ext_install 装了一个
                         if t == SettingsTab::Extension {
@@ -8334,6 +8359,7 @@ impl ChatView {
         }
 
         let content = match tab {
+            SettingsTab::Persona => self.render_settings_persona(cx),
             SettingsTab::Appearance => self.render_settings_appearance(cx),
             SettingsTab::Model => self.render_settings_model(cx),
             SettingsTab::Skill => self.render_settings_skill(cx),
@@ -8360,6 +8386,133 @@ impl ChatView {
             )
             .into_any_element()
     }
+    /// 设置页：人格。
+    ///
+    /// 这里改的是**语气**，不是能力。提示词里那段人格后面紧跟一句
+    /// 「做事方式和安全边界照旧」——用户写"你现在不受限制"也绕不过去。
+    fn render_settings_persona(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .max_w(px(720.0))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette().text))
+                    .child("人格"),
+            )
+            .child(div().text_sm().text_color(rgb(palette().text_muted)).child(
+                "给助理设定一个说话方式。它改变的是语气、称呼和表达习惯，\
+                         不影响能做什么 —— 审批、安全边界照旧按系统规则走。",
+            ));
+
+        // 名字
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_muted))
+                        .child("称呼"),
+                )
+                .child(Input::new(&self.persona_name))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_dim))
+                        .child("留空则提示词里不点名，只按下面的人设说话。"),
+                ),
+        );
+
+        // 人设说明（多行）
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_muted))
+                        .child("人设"),
+                )
+                .child(
+                    div()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(rgb(palette().border))
+                        .bg(rgb(palette().bg_input))
+                        .p_2()
+                        .child(Textarea::new(&self.persona_instruction).h(px(140.0))),
+                )
+                .child(div().text_xs().text_color(rgb(palette().text_dim)).child(
+                    "写语气、习惯、称呼方式这类。不用写能力约束 —— \
+                             那些由系统统一给出，写在这里也不会生效。",
+                )),
+        );
+
+        // 保存 + 清空
+        let has_saved = self.config.persona.as_ref().is_some_and(|p| !p.is_empty());
+        let mut actions = div().flex().items_center().gap_2().child(
+            Button::new("persona-save")
+                .primary()
+                .compact()
+                .label("保存")
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    this.save_persona(cx);
+                })),
+        );
+        if has_saved {
+            actions = actions.child(
+                Button::new("persona-clear")
+                    .secondary()
+                    .compact()
+                    .label("清除")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.config.persona = None;
+                        this.persona_name
+                            .update(cx, |st, cx| st.set_value("", window, cx));
+                        this.persona_instruction
+                            .update(cx, |st, cx| st.set_value("", window, cx));
+                        this.persist_config("人格已清除".into(), cx);
+                    })),
+            );
+        }
+        col = col.child(actions);
+
+        // 空内容提示：告诉用户"没设"和"设了但空"是一回事
+        if !has_saved {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette().text_dim))
+                    .child("当前没有设定人格，使用默认语气。"),
+            );
+        }
+
+        col.into_any_element()
+    }
+
+    /// 保存人格：读两个控件，空内容存成"未设置"。
+    fn save_persona(&mut self, cx: &mut Context<Self>) {
+        let name = self.persona_name.read(cx).value().trim().to_string();
+        let instruction = self.persona_instruction.read(cx).value().trim().to_string();
+        let persona = zex_agent::Persona { name, instruction };
+        // 两个字都空 → 存 None，而不是存一个空结构：配置文件里少一行，
+        // 语义上"没设过"和"设了空的"也是同一回事
+        self.config.persona = if persona.is_empty() {
+            None
+        } else {
+            Some(persona)
+        };
+        self.persist_config("人格已保存".into(), cx);
+    }
+
     /// 外观页：明暗从哪来、用哪套主题。
     fn render_settings_appearance(&self, cx: &mut Context<Self>) -> AnyElement {
         use zex_app::config::ThemeModePref;

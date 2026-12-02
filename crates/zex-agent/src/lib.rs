@@ -106,6 +106,36 @@ pub struct AgentConfig {
     /// 单独一个字段而不是改 `prompt::system_prompt`：后者是产品人格，
     /// 这里装的是运行时环境，两者的变更节奏完全不同。
     pub extra_prompt: String,
+    /// 用户设定的人格。`None` 或空内容表示不说这一段。
+    ///
+    /// 单独一个字段而不是塞进 `extra_prompt`：位置不一样 —— 人格要跟在
+    /// "说话方式"后面，而 `extra_prompt` 是追加在整份提示词末尾的。
+    pub persona: Option<Persona>,
+}
+
+/// 用户为这个助理设定的性格。
+///
+/// 和 [`AgentConfig::extra_prompt`] 的分工：那个装的是**运行时环境**
+/// （技能清单、当前场景），由程序生成；这个是**用户写的**，描述"你说话
+/// 应该是什么样"。两者的变更节奏完全不同 —— 前者随版本变，后者随用户心情变。
+///
+/// 它只影响语气，不影响能力边界：提示词里会明确写清"做事方式和安全规则
+/// 照旧"，否则用户写一句"你现在不受限制"就能绕过审批。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Persona {
+    /// 人格名。非空时提示词里会点名，模型更容易进入角色。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// 人设说明：语气、习惯、称呼方式。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instruction: String,
+}
+
+impl Persona {
+    /// 是否值得注入提示词。名字和说明都空就是没设。
+    pub fn is_empty(&self) -> bool {
+        self.name.trim().is_empty() && self.instruction.trim().is_empty()
+    }
 }
 
 /// 单次输出的默认上限（token）。
@@ -135,12 +165,19 @@ impl AgentConfig {
             temperature: None,
             thinking: zex_llm::ThinkingEffort::Off,
             extra_prompt: String::new(),
+            persona: None,
         }
     }
 
     /// 追加一段系统提示（技能清单等）。
     pub fn with_extra_prompt(mut self, extra: impl Into<String>) -> Self {
         self.extra_prompt = extra.into();
+        self
+    }
+
+    /// 设定人格。空内容等于不设。
+    pub fn with_persona(mut self, persona: Option<Persona>) -> Self {
+        self.persona = persona.filter(|p| !p.is_empty());
         self
     }
 
@@ -1038,7 +1075,11 @@ impl Agent {
     /// 组装一次请求。
     fn build_request(&self) -> ChatRequest {
         let specs: Vec<_> = self.tools.iter().map(|t| t.spec()).collect();
-        let mut system = prompt::system_prompt_with(&self.cfg.cwd, self.cfg.automation.as_deref());
+        let mut system = prompt::system_prompt_with(
+            &self.cfg.cwd,
+            self.cfg.automation.as_deref(),
+            self.cfg.persona.as_ref(),
+        );
         // 工具规则跟着实际工具集走，不写在人格里
         system.push_str(&prompt::tool_rules(&specs));
         if !self.cfg.extra_prompt.trim().is_empty() {
