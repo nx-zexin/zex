@@ -117,6 +117,12 @@ pub struct AgentConfig {
     /// 位置也不同 —— 它要放在"你在哪里"之后、做事方式之前：模型得先知道
     /// 在给谁干活，再谈怎么干。
     pub user_profile: Option<String>,
+    /// 这个会话的任务预设：干什么、有哪些固定约束。
+    ///
+    /// 和 [`Self::user_profile`] 的区别：那个说"用户是谁"（跨会话不变），
+    /// 这个说"本次会话要做什么"（换会话就换）。它由 `run_task` 每轮从库里读，
+    /// 所以改了立刻对下一个任务生效。
+    pub session_brief: Option<String>,
 }
 
 /// 用户为这个助理设定的性格。
@@ -173,6 +179,7 @@ impl AgentConfig {
             extra_prompt: String::new(),
             persona: None,
             user_profile: None,
+            session_brief: None,
         }
     }
 
@@ -185,6 +192,12 @@ impl AgentConfig {
     /// 设定用户的自我介绍。空内容等于不设。
     pub fn with_user_profile(mut self, profile: Option<String>) -> Self {
         self.user_profile = profile.filter(|p| !p.trim().is_empty());
+        self
+    }
+
+    /// 设定会话级预设。空内容等于不设。
+    pub fn with_session_brief(mut self, brief: Option<String>) -> Self {
+        self.session_brief = brief.filter(|p| !p.trim().is_empty());
         self
     }
 
@@ -1093,6 +1106,7 @@ impl Agent {
             self.cfg.automation.as_deref(),
             self.cfg.persona.as_ref(),
             self.cfg.user_profile.as_deref(),
+            self.cfg.session_brief.as_deref(),
         );
         // 工具规则跟着实际工具集走，不写在人格里
         system.push_str(&prompt::tool_rules(&specs));

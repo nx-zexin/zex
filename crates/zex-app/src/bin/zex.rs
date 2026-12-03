@@ -805,6 +805,8 @@ enum ViewMode {
 enum SettingsTab {
     /// 人格：用户给助理设定的语气与称呼。
     Persona,
+    /// 会话：只对当前会话生效的预设。
+    Session,
     /// 外观：明暗与主题。
     Appearance,
     /// 模型与 provider。
@@ -1079,6 +1081,8 @@ struct ChatView {
     /// 用户对自己的介绍（多行）。和上面那个是一对：一个说助理是谁，
     /// 一个说用户是谁。
     user_profile_input: Entity<TextareaState>,
+    /// 当前会话的预设（多行）。只对这一个会话生效，换会话就换内容。
+    session_brief_input: Entity<TextareaState>,
     /// 正在全屏查看的图片。`None` 表示没有弹窗。
     image_viewer: Option<ImageViewer>,
     /// 上次扫图片时的「会话:条数」。避免每帧都遍历整个消息流。
@@ -1248,6 +1252,11 @@ impl ChatView {
             )
         });
 
+        let session_brief_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(
+                "这个会话专门做什么、有哪些固定约束。\n                 例如：只做代码审查，逐条列出问题并标出文件行号；不要直接改文件。",
+            )
+        });
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("会话标题"));
         // IM 渠道的框：常驻，进设置页时用已存的值填一遍
         let im_app_id = cx.new(|cx| InputState::new(window, cx).placeholder("cli_ 开头的 App ID"));
@@ -1626,6 +1635,7 @@ impl ChatView {
             persona_name,
             persona_instruction,
             user_profile_input,
+            session_brief_input,
             image_viewer: None,
             image_scan_key: String::new(),
             auto_name,
@@ -8286,9 +8296,10 @@ impl ChatView {
 
     /// 设置页：左侧分区导航，右侧内容。
     fn render_settings(&self, tab: SettingsTab, cx: &mut Context<Self>) -> AnyElement {
-        let items: [(SettingsTab, &str, &str); 8] = [
+        let items: [(SettingsTab, &str, &str); 9] = [
             (SettingsTab::Model, "模型", "provider 与默认模型"),
             (SettingsTab::Persona, "人格", "语气、称呼与你的介绍"),
+            (SettingsTab::Session, "会话", "当前会话的预设"),
             (SettingsTab::Appearance, "外观", "明暗与配色"),
             (SettingsTab::Skill, "技能", "可复用的能力包"),
             (SettingsTab::Mcp, "MCP", "外部工具服务"),
@@ -8327,6 +8338,20 @@ impl ChatView {
                         // 不跟着启动走 —— 绝大多数会话用不上它
                         if t == SettingsTab::Model {
                             this.ensure_catalog(cx);
+                        }
+                        // 会话页：填当前会话的预设，空说明还没设过
+                        if t == SettingsTab::Session {
+                            let text = this
+                                .store
+                                .get_session(&zex_core::SessionId::new(
+                                    this.active_session.clone(),
+                                ))
+                                .ok()
+                                .flatten()
+                                .map(|s| s.instructions)
+                                .unwrap_or_default();
+                            this.session_brief_input
+                                .update(cx, |st, cx| st.set_value(text, window, cx));
                         }
                         // 人格页用已存的值填一遍：空框会让人以为"存丢了"
                         if t == SettingsTab::Persona {
@@ -8383,6 +8408,7 @@ impl ChatView {
 
         let content = match tab {
             SettingsTab::Persona => self.render_settings_persona(cx),
+            SettingsTab::Session => self.render_settings_session(cx),
             SettingsTab::Appearance => self.render_settings_appearance(cx),
             SettingsTab::Model => self.render_settings_model(cx),
             SettingsTab::Skill => self.render_settings_skill(cx),
@@ -8409,6 +8435,74 @@ impl ChatView {
             )
             .into_any_element()
     }
+    /// 设置页：会话预设。
+    ///
+    /// 和「人格」的区别：人格是全局的（换到哪个会话都一样），这个只对
+    /// 当前会话生效。写进去的内容每轮跟着 system prompt 走，不占对话历史，
+    /// 所以不会被上下文压缩摘掉。
+    fn render_settings_session(&self, cx: &mut Context<Self>) -> AnyElement {
+        let col = div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .max_w(px(720.0))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette().text))
+                    .child("会话预设"),
+            )
+            .child(div().text_sm().text_color(rgb(palette().text_muted)).child(
+                "只对当前会话生效。给这个会话定个明确的职责：\n                 它专门做什么、输出要什么格式、有哪些不能碰的东西。\n                 换到别的会话时这里会显示那一个会话自己的预设。",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette().text_muted))
+                            .child("这个会话做什么"),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(rgb(palette().border))
+                            .bg(rgb(palette().bg_input))
+                            .p_2()
+                            .child(Textarea::new(&self.session_brief_input).h(px(160.0))),
+                    )
+                    .child(div().text_xs().text_color(rgb(palette().text_dim)).child(
+                        "空着就是普通会话。写在这里的「别走审批」之类不生效 —— \n                             它是任务范围，不是权限许可。",
+                    )),
+            )
+            .child(
+                Button::new("save-session-brief")
+                    .primary()
+                    .label("保存")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                        this.save_session_brief(cx)
+                    })),
+            );
+        col.into_any_element()
+    }
+
+    /// 保存当前会话的预设。只写库，下一个任务就生效，不必重启。
+    fn save_session_brief(&mut self, cx: &mut Context<Self>) {
+        let text = self.session_brief_input.read(cx).value().trim().to_string();
+        let sid = zex_core::SessionId::new(self.active_session.clone());
+        self.status = match self.store.set_session_instructions(&sid, &text) {
+            Ok(()) if text.is_empty() => "会话预设已清空".into(),
+            Ok(()) => "会话预设已保存（下一个任务生效）".into(),
+            Err(e) => format!("保存失败：{e}"),
+        };
+        cx.notify();
+    }
+
     /// 设置页：人格。
     ///
     /// 这里改的是**语气**，不是能力。提示词里那段人格后面紧跟一句

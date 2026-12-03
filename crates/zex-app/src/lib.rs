@@ -879,6 +879,13 @@ pub fn spawn_core(
                                         .user_profile
                                         .filter(|p| !p.trim().is_empty());
                                 }
+                                // 会话级预设同理：每轮从库里读一次，用户在会话
+                                // 设置里改完下一个任务就生效。读失败就沿用旧值，
+                                // 不能因为一次查询抖动就把预设吞掉。
+                                if let Ok(Some(sess)) = store.get_session(&session) {
+                                    task_cfg.session_brief = Some(sess.instructions)
+                                        .filter(|t| !t.trim().is_empty());
+                                }
                                 if let Some(t) = thinking {
                                     task_cfg.thinking = t;
                                 }

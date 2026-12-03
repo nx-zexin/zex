@@ -22,6 +22,28 @@ pub struct Session {
     pub updated_at: i64,
     /// 这个会话的运行模式。
     pub mode: zex_core::RunMode,
+    /// 会话级预设：这个会话是干什么的、有哪些固定约束。
+    ///
+    /// 空串 = 没有预设。它会被拼进**每轮**的 system prompt（不在对话历史里），
+    /// 所以要短 —— 它跟着每一次请求走，长期占着上下文窗口。
+    pub instructions: String,
+}
+
+/// 把一行查询结果映射成 [`Session`]。
+///
+/// 抽出来是因为有四处 `SELECT` 用同一份列清单；加一列时漏改任何一处，
+/// 读出来的就会是错位的值 —— 而且是静默的。
+fn row_to_session(r: &rusqlite::Row) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: SessionId::new(r.get::<_, String>(0)?),
+        title: r.get(1)?,
+        model: r.get(2)?,
+        cwd: r.get(3)?,
+        created_at: r.get(4)?,
+        updated_at: r.get(5)?,
+        mode: parse_mode(r.get::<_, String>(6)?),
+        instructions: r.get(7)?,
+    })
 }
 
 impl Store {
@@ -46,6 +68,7 @@ impl Store {
             created_at: ts,
             updated_at: ts,
             mode: zex_core::RunMode::default(),
+            instructions: String::new(),
         })
     }
 
@@ -53,19 +76,9 @@ impl Store {
     pub fn get_session(&self, id: &SessionId) -> Result<Option<Session>> {
         self.with_conn(|c| {
             c.query_row(
-                "SELECT id, title, model, cwd, created_at, updated_at, mode FROM sessions WHERE id = ?1",
+                "SELECT id, title, model, cwd, created_at, updated_at, mode, instructions FROM sessions WHERE id = ?1",
                 params![id.as_str()],
-                |r| {
-                    Ok(Session {
-                        id: SessionId::new(r.get::<_, String>(0)?),
-                        title: r.get(1)?,
-                        model: r.get(2)?,
-                        cwd: r.get(3)?,
-                        created_at: r.get(4)?,
-                        updated_at: r.get(5)?,
-                        mode: parse_mode(r.get::<_, String>(6)?),
-                    })
-                },
+                row_to_session,
             )
             .optional()
             .map_err(|e| Error::Store(format!("查询会话失败: {e}")))
@@ -77,22 +90,12 @@ impl Store {
         self.with_conn(|c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT id, title, model, cwd, created_at, updated_at, mode
+                    "SELECT id, title, model, cwd, created_at, updated_at, mode, instructions
                      FROM sessions ORDER BY updated_at DESC LIMIT ?1",
                 )
                 .map_err(|e| Error::Store(e.to_string()))?;
             let rows = stmt
-                .query_map(params![limit as i64], |r| {
-                    Ok(Session {
-                        id: SessionId::new(r.get::<_, String>(0)?),
-                        title: r.get(1)?,
-                        model: r.get(2)?,
-                        cwd: r.get(3)?,
-                        created_at: r.get(4)?,
-                        updated_at: r.get(5)?,
-                        mode: parse_mode(r.get::<_, String>(6)?),
-                    })
-                })
+                .query_map(params![limit as i64], row_to_session)
                 .map_err(|e| Error::Store(e.to_string()))?;
             let mut out = Vec::new();
             for row in rows {
@@ -113,7 +116,7 @@ impl Store {
         self.with_conn(|c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT id, title, model, cwd, created_at, updated_at, mode
+                    "SELECT id, title, model, cwd, created_at, updated_at, mode, instructions
                      FROM sessions
                      WHERE id NOT IN (SELECT session_id FROM sub_agents)
                        -- 扩展面板的会话：它自己有一页界面，不必再占一行
@@ -127,17 +130,7 @@ impl Store {
                 )
                 .map_err(|e| Error::Store(e.to_string()))?;
             let rows = stmt
-                .query_map(params![limit as i64], |r| {
-                    Ok(Session {
-                        id: SessionId::new(r.get::<_, String>(0)?),
-                        title: r.get(1)?,
-                        model: r.get(2)?,
-                        cwd: r.get(3)?,
-                        created_at: r.get(4)?,
-                        updated_at: r.get(5)?,
-                        mode: parse_mode(r.get::<_, String>(6)?),
-                    })
-                })
+                .query_map(params![limit as i64], row_to_session)
                 .map_err(|e| Error::Store(e.to_string()))?;
             let mut out = Vec::new();
             for row in rows {
@@ -212,24 +205,14 @@ impl Store {
         self.with_conn(|c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT id, title, model, cwd, created_at, updated_at, mode
+                    "SELECT id, title, model, cwd, created_at, updated_at, mode, instructions
                      FROM sessions
                      WHERE id LIKE 'im-%'
                      ORDER BY updated_at DESC",
                 )
                 .map_err(|e| Error::Store(e.to_string()))?;
             let rows = stmt
-                .query_map([], |r| {
-                    Ok(Session {
-                        id: SessionId::new(r.get::<_, String>(0)?),
-                        title: r.get(1)?,
-                        model: r.get(2)?,
-                        cwd: r.get(3)?,
-                        created_at: r.get(4)?,
-                        updated_at: r.get(5)?,
-                        mode: parse_mode(r.get::<_, String>(6)?),
-                    })
-                })
+                .query_map([], row_to_session)
                 .map_err(|e| Error::Store(e.to_string()))?;
             let mut out = Vec::new();
             for row in rows {
@@ -261,6 +244,21 @@ impl Store {
                 params![model, id.as_str()],
             )
             .map_err(|e| Error::Store(format!("更新会话模型失败: {e}")))?;
+            Ok(())
+        })
+    }
+
+    /// 设置会话级预设。空串等于清空。
+    ///
+    /// 只写库，不动内存里的会话副本：下一次 `run_task` 会重新读，
+    /// 所以下一个任务就生效，不必重启。
+    pub fn set_session_instructions(&self, id: &SessionId, text: &str) -> Result<()> {
+        self.with_conn(|c| {
+            c.execute(
+                "UPDATE sessions SET instructions = ?2 WHERE id = ?1",
+                params![id.as_str(), text],
+            )
+            .map_err(|e| Error::Store(format!("保存会话预设失败: {e}")))?;
             Ok(())
         })
     }
@@ -326,6 +324,39 @@ fn mode_str(mode: zex_core::RunMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 预设默认空、能存能取、能清空。
+    #[test]
+    fn session_instructions_roundtrip() {
+        let s = Store::in_memory().unwrap();
+        let ses = s.create_session("预设", "deepseek-chat", "/tmp").unwrap();
+        // 新会话没有预设：空串而不是 None，读的地方不用分两种情况
+        assert_eq!(ses.instructions, "");
+        assert_eq!(s.get_session(&ses.id).unwrap().unwrap().instructions, "");
+
+        s.set_session_instructions(&ses.id, "只做代码审查，不要改文件")
+            .unwrap();
+        assert_eq!(
+            s.get_session(&ses.id).unwrap().unwrap().instructions,
+            "只做代码审查，不要改文件"
+        );
+
+        // 清空后回到空串
+        s.set_session_instructions(&ses.id, "").unwrap();
+        assert_eq!(s.get_session(&ses.id).unwrap().unwrap().instructions, "");
+    }
+
+    /// 预设不能漏到别的会话上 —— 这是"按会话隔离"的最低要求。
+    #[test]
+    fn instructions_are_isolated_per_session() {
+        let s = Store::in_memory().unwrap();
+        let a = s.create_session("A", "m", "/tmp").unwrap();
+        let b = s.create_session("B", "m", "/tmp").unwrap();
+        s.set_session_instructions(&a.id, "A 的预设").unwrap();
+
+        assert_eq!(s.get_session(&a.id).unwrap().unwrap().instructions, "A 的预设");
+        assert_eq!(s.get_session(&b.id).unwrap().unwrap().instructions, "");
+    }
 
     #[test]
     fn session_mode_defaults_to_normal_and_roundtrips() {

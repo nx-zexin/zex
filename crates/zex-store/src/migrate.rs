@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use zex_core::{Error, Result};
 
 /// 当前 schema 版本。新增迁移时 +1。
-pub const LATEST: i64 = 6;
+pub const LATEST: i64 = 7;
 
 /// 跑完所有未应用的迁移。
 pub fn run(conn: &Connection) -> Result<()> {
@@ -31,6 +31,7 @@ pub fn run(conn: &Connection) -> Result<()> {
             3 => v4_session_mode(conn)?,
             4 => v5_subagent_parent(conn)?,
             5 => v6_automations(conn)?,
+            6 => v7_session_instructions(conn)?,
             other => {
                 // 正常情况下不可达：version 已在上面校验过 <= LATEST
                 return Err(Error::Store(format!("迁移分支缺失: 版本 {other}")));
@@ -249,6 +250,21 @@ fn v5_subagent_parent(conn: &Connection) -> Result<()> {
         "#,
     )
     .map_err(|e| Error::Store(format!("v5 迁移失败: {e}")))?;
+    Ok(())
+}
+
+/// v7：会话级预设。
+///
+/// 专用会话（「这个会话只做代码审查」）需要一段固定说明。它必须每轮重新
+/// 拼进 system prompt，而不是塞成首条消息 —— 对话历史会被压缩摘要掉，
+/// 首条消息活不到会话后期，而预设是要全程生效的。
+fn v7_session_instructions(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        ALTER TABLE sessions ADD COLUMN instructions TEXT NOT NULL DEFAULT '';
+        "#,
+    )
+    .map_err(|e| Error::Store(format!("v7 迁移失败: {e}")))?;
     Ok(())
 }
 
