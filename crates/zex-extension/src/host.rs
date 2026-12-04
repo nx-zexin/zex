@@ -446,6 +446,8 @@ export function ask(prompt: string): Promise<string>;\n\
 export function session(): string;\n\
 /** 本扩展的显示名。 */\n\
 export function name(): string;\n\
+/** 把扩展目录里的相对路径转成绝对路径（图片等资源用）。 */\n\
+export function asset(name: string): string;\n\
 /** 最近的任务（最多 50 条）。只读。 */\n\
 export function hostTasks(): Array<{\n\
 id: string;\n\
@@ -593,6 +595,8 @@ fn zex_module(
     let ask_session = ext.session_id();
     let id_session = ask_session.clone();
     let title = ext.name.clone();
+    // 卡片里引用自己目录下的资源（图片）时用它拼绝对路径
+    let asset_dir = ext.dir.clone();
 
     HostModule::new(module_name(&ext.id))
         .declarations(format!("/** {title} 的宿主接口。 */\n{HOST_API_BODY}"))
@@ -717,6 +721,15 @@ fn zex_module(
                     .unwrap_or_default(),
             };
             Ok(HostValue::from(text))
+        })
+        .function("asset", move |args| {
+            let name = args.string(0)?;
+            let candidate = asset_dir.join(name);
+            // 只认扩展目录里的文件：`../` 这类穿越一律拒绝
+            if candidate.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                return Err(HostError::from("asset 路径不能包含 .."));
+            }
+            Ok(HostValue::from(candidate.to_string_lossy().to_string()))
         })
         .function("busy", move |_| {
             Ok(HostValue::from(busy_bridge.is_waiting(&busy_session)))

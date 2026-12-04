@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use gpui_shell::gpui::{
     AnyElement, Background, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder,
-    ParentElement, Pixels, Point, RenderImage, Styled, Window, canvas, div, point, px, rgb,
-    rgba, size,
+    ParentElement, Pixels, Point, RenderImage, Styled, Window, canvas, div, linear_color_stop, linear_gradient, point,
+    px, rgb, rgba, size,
 };
 use image::Frame;
 use smallvec::SmallVec;
@@ -169,16 +169,47 @@ impl ComponentMaterializer for CanvasMaterializer {
                 loaded
             },
             move |bounds, loaded, window, _| paint(&painted, &loaded, bounds, window),
-        );
+        )
+        // 绝对定位填满外层容器：文字要叠在它上面，所以它必须是一个
+        // 独立铺满的层，而不是把容器撑开
+        .absolute()
+        .size_full();
 
-        let mut wrapper = div();
+        // 文字走叠加的文本元素：canvas 的 paint 阶段拿不到字体系统，
+        // 在那里做 shaping 要么借不到窗口，要么每帧重排。垫在上层够用。
+        let mut wrapper = div().relative();
         if let Some(w) = width {
             wrapper = wrapper.w(px(w));
         }
         if let Some(h) = height {
             wrapper = wrapper.h(px(h));
         }
-        request.finish(wrapper.child(element))
+        // 画布垫底，文字叠加其上：反过来文字会被矩形盖住
+        wrapper = wrapper.child(element);
+        for op in &ops {
+            if op.get("t").and_then(Value::as_str) != Some("text") {
+                continue;
+            }
+            let Some(text) = op.get("s").and_then(Value::as_str) else {
+                continue;
+            };
+            let size = num(op, "size").max(1.0);
+            wrapper = wrapper.child(
+                div()
+                    .absolute()
+                    .left(px(num(op, "x")))
+                    .top(px(num(op, "y")))
+                    .text_size(px(size))
+                    .text_color(
+                        op.get("color")
+                            .and_then(Value::as_str)
+                            .and_then(parse_hex)
+                            .unwrap_or_default(),
+                    )
+                    .child(text.to_string()),
+            );
+        }
+        request.finish(wrapper)
     }
 }
 
@@ -192,8 +223,8 @@ fn paint(
     for (index, op) in ops.iter().enumerate() {
         match op.get("t").and_then(Value::as_str).unwrap_or_default() {
             "clear" => {
-                if let Some(color) = fill_of(op) {
-                    window.paint_quad(quad(bounds, 0.0, color, None, 0.0));
+                if let Some(fill) = background_of(op) {
+                    window.paint_quad(quad(bounds, 0.0, fill, None, 0.0));
                 }
             }
             "rect" => {
@@ -203,11 +234,11 @@ fn paint(
                 );
                 let stroke = stroke_of(op);
                 let width = num(op, "sw");
-                if fill_of(op).is_some() || stroke.is_some() {
+                if background_of(op).is_some() || stroke.is_some() {
                     window.paint_quad(quad(
                         area,
                         num(op, "r"),
-                        fill_of(op).unwrap_or_default(),
+                        background_of(op).unwrap_or_default(),
                         stroke,
                         width,
                     ));
@@ -218,7 +249,7 @@ fn paint(
                 builder.move_to(at(bounds, num(op, "x1"), num(op, "y1")));
                 builder.line_to(at(bounds, num(op, "x2"), num(op, "y2")));
                 if let Ok(path) = builder.build() {
-                    if let Some(color) = stroke_of(op).or_else(|| fill_of(op)) {
+                    if let Some(color) = stroke_of(op) {
                         window.paint_path(path, color);
                     }
                 }
@@ -234,11 +265,74 @@ fn paint(
                 // 画不出图片不该打断整帧：其余的图照样画
                 let _ = window.paint_image(area, area, Corners::all(px(num(op, "r"))), data, 0, false);
             }
+            "circle" => {
+                let (cx0, cy0, radius) = (num(op, "cx"), num(op, "cy"), num(op, "r"));
+                if radius <= 0.0 {
+                    continue;
+                }
+                // 圆用四段三次贝塞尔近似，误差在 0.02% 以内
+                let k = 0.5523 * radius;
+                let mut builder = if fill_color_of(op).is_some() {
+                    PathBuilder::fill()
+                } else {
+                    PathBuilder::stroke(px(num(op, "sw").max(1.0)))
+                };
+                builder.move_to(at(bounds, cx0 + radius, cy0));
+                builder.cubic_bezier_to(
+                    at(bounds, cx0, cy0 + radius),
+                    at(bounds, cx0 + radius, cy0 + k),
+                    at(bounds, cx0 + k, cy0 + radius),
+                );
+                builder.cubic_bezier_to(
+                    at(bounds, cx0 - radius, cy0),
+                    at(bounds, cx0 - k, cy0 + radius),
+                    at(bounds, cx0 - radius, cy0 + k),
+                );
+                builder.cubic_bezier_to(
+                    at(bounds, cx0, cy0 - radius),
+                    at(bounds, cx0 - radius, cy0 - k),
+                    at(bounds, cx0 - k, cy0 - radius),
+                );
+                builder.cubic_bezier_to(
+                    at(bounds, cx0 + radius, cy0),
+                    at(bounds, cx0 + k, cy0 - radius),
+                    at(bounds, cx0 + radius, cy0 - k),
+                );
+                builder.close();
+                if let Ok(path) = builder.build() {
+                    if let Some(color) = stroke_of(op) {
+                        window.paint_path(path, color);
+                    } else if let Some(filled) = fill_color_of(op) {
+                        window.paint_path(path, filled);
+                    }
+                }
+            }
+            "arc" => {
+                // 角度用度，0 度指向右，顺时针为正；用折线近似，段数固定
+                let (cx0, cy0, radius) = (num(op, "cx"), num(op, "cy"), num(op, "r"));
+                let (from, to) = (num(op, "from"), num(op, "to"));
+                let Some(color) = stroke_of(op) else { continue };
+                let steps = 48;
+                let mut builder = PathBuilder::stroke(px(num(op, "sw").max(1.0)));
+                for step in 0..=steps {
+                    let ratio = step as f32 / steps as f32;
+                    let angle = (from + (to - from) * ratio).to_radians();
+                    let point = at(bounds, cx0 + radius * angle.cos(), cy0 + radius * angle.sin());
+                    if step == 0 {
+                        builder.move_to(point);
+                    } else {
+                        builder.line_to(point);
+                    }
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            }
             "path" => {
                 let Some(d) = op.get("d").and_then(Value::as_str) else {
                     continue;
                 };
-                let filled = fill_of(op);
+                let filled = fill_color_of(op);
                 let stroke = stroke_of(op);
                 let mut builder = if filled.is_some() {
                     PathBuilder::fill()
@@ -247,8 +341,8 @@ fn paint(
                 };
                 trace_path(&mut builder, d, bounds);
                 if let Ok(path) = builder.build() {
-                    if let Some(color) = filled.or(stroke) {
-                        window.paint_path(path, color);
+                    if let Some(filled) = stroke.or(filled) {
+                        window.paint_path(path, filled);
                     }
                 }
             }
@@ -261,14 +355,14 @@ fn paint(
 fn quad(
     bounds: Bounds<Pixels>,
     radius: f32,
-    fill: Hsla,
+    fill: Background,
     stroke: Option<Hsla>,
     stroke_width: f32,
 ) -> PaintQuad {
     PaintQuad {
         bounds,
         corner_radii: Corners::all(px(radius)),
-        background: Background::from(fill),
+        background: fill,
         border_widths: Edges::all(px(stroke_width)),
         border_color: stroke.unwrap_or_default(),
         border_style: BorderStyle::default(),
@@ -284,8 +378,27 @@ fn num(op: &Value, key: &str) -> f32 {
     op.get(key).and_then(Value::as_f64).unwrap_or(0.0) as f32
 }
 
-fn fill_of(op: &Value) -> Option<Hsla> {
+/// 只取纯色填充（path 的填充不吃渐变，这里返回主色）。
+fn fill_color_of(op: &Value) -> Option<Hsla> {
     op.get("fill").and_then(Value::as_str).and_then(parse_hex)
+}
+
+/// `fill` 要么是一个颜色，要么是一个线性渐变对象。
+fn background_of(op: &Value) -> Option<Background> {
+    match op.get("fill") {
+        Some(Value::String(text)) => parse_hex(text).map(Background::from),
+        Some(Value::Object(spec)) => {
+            let from = spec.get("from").and_then(Value::as_str).and_then(parse_hex)?;
+            let to = spec.get("to").and_then(Value::as_str).and_then(parse_hex)?;
+            let angle = spec.get("angle").and_then(Value::as_f64).unwrap_or(90.0) as f32;
+            Some(linear_gradient(
+                angle,
+                linear_color_stop(from, 0.0),
+                linear_color_stop(to, 1.0),
+            ))
+        }
+        _ => None,
+    }
 }
 
 fn stroke_of(op: &Value) -> Option<Hsla> {
