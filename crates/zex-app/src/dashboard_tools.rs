@@ -94,7 +94,7 @@ impl UpdateDashboardLayout {
     ///
     /// 抽成纯函数是为了能测：真正写盘那一步会碰用户的 `config.json`，
     /// 测试里不能干那种事。
-    pub fn build(args: &UpdateArgs) -> Result<crate::config::DashboardLayout> {
+    pub fn build(args: &UpdateArgs, known: &[(String, String, String)]) -> Result<crate::config::DashboardLayout> {
         if args.reset {
             return Ok(crate::config::DashboardLayout::default());
         }
@@ -119,14 +119,14 @@ impl UpdateDashboardLayout {
 
         // 不认识的 id 直接拒绝。静默忽略的话模型会以为改成功了，
         // 用户却在界面上找不到那张卡片
-        let known: Vec<&str> = BUILTIN_CARDS.iter().map(|(id, _, _)| *id).collect();
-        if let Some(bad) = args.cards.iter().find(|c| !known.contains(&c.id.as_str())) {
+        let ids: Vec<&str> = known.iter().map(|(id, _, _)| id.as_str()).collect();
+        if let Some(bad) = args.cards.iter().find(|c| !ids.contains(&c.id.as_str())) {
             return Err(Error::BadArgs {
                 tool: UpdateDashboardLayout::NAME.into(),
                 message: format!(
                     "没有叫 `{}` 的卡片。可用的有：{}",
                     bad.id,
-                    known.join("、")
+                    ids.join("、")
                 ),
             });
         }
@@ -146,16 +146,36 @@ impl UpdateDashboardLayout {
         Ok(layout.normalized())
     }
 
+    /// 当前所有可用的卡片：内置的几个 + 已装扩展里声明了卡片的。
+    ///
+    /// 每次调用现扫目录：改布局不是热路径，而缓存会让"刚装的扩展
+    /// 排不进布局"变成需要重启才能解决的怪问题。
+    pub fn available_cards() -> Vec<(String, String, String)> {
+        let mut out: Vec<(String, String, String)> = BUILTIN_CARDS
+            .iter()
+            .map(|(id, name, about)| (id.to_string(), name.to_string(), about.to_string()))
+            .collect();
+        for ext in zex_extension::scan_default() {
+            let Some(card) = &ext.card else { continue };
+            out.push((
+                format!("ext:{}", ext.id),
+                card.title.clone(),
+                format!("扩展「{}」提供的工作台卡片", ext.name),
+            ));
+        }
+        out
+    }
+
     /// 把布局渲染成给模型看的文本。
     ///
     /// 模型看不见界面，只能靠这段文字判断自己改成了什么样。
-    fn describe(layout: &crate::config::DashboardLayout) -> String {
+    fn describe(layout: &crate::config::DashboardLayout, known: &[(String, String, String)]) -> String {
         let mut out = String::from("当前工作台布局（从上到下）：\n");
         for (i, slot) in layout.cards.iter().enumerate() {
-            let (name, about) = BUILTIN_CARDS
+            let (name, about) = known
                 .iter()
                 .find(|(id, _, _)| *id == slot.id)
-                .map(|(_, name, about)| (*name, *about))
+                .map(|(_, name, about)| (name.as_str(), about.as_str()))
                 .unwrap_or(("（未知）", ""));
             let state = if slot.visible { "显示" } else { "隐藏" };
             let limit = slot
@@ -202,7 +222,8 @@ impl Tool for UpdateDashboardLayout {
     }
 
     async fn call(&self, _cx: &dyn ToolCtx, args: UpdateArgs) -> Result<ToolOutput> {
-        let layout = Self::build(&args)?;
+        let known = Self::available_cards();
+        let layout = Self::build(&args, &known)?;
 
         let mut cfg = crate::config::read_file_config().unwrap_or_default();
         cfg.dashboard = layout.clone();
@@ -210,10 +231,13 @@ impl Tool for UpdateDashboardLayout {
 
         // 通知 UI 重绘：不刷新的话用户会觉得"说改好了但没变"
         let _ = self.ev_tx.send(CoreEvent::DashboardChanged).await;
-        tracing::info!(布局 = %Self::describe(&layout), "工作台布局已更新");
+        tracing::info!(布局 = %Self::describe(&layout, &known), "工作台布局已更新");
 
         Ok(ToolOutput {
-            content: format!("已更新，界面立即生效。\n\n{}", Self::describe(&layout)),
+            content: format!(
+                "已更新，界面立即生效。\n\n{}",
+                Self::describe(&layout, &known)
+            ),
             is_error: false,
             meta: None,
         })
@@ -223,6 +247,14 @@ impl Tool for UpdateDashboardLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 测试只关心内置卡片，不扫真实扩展目录。
+    fn builtin() -> Vec<(String, String, String)> {
+        BUILTIN_CARDS
+            .iter()
+            .map(|(i, n, d)| (i.to_string(), n.to_string(), d.to_string()))
+            .collect()
+    }
 
     fn arg(id: &str, visible: bool, limit: Option<usize>) -> CardArg {
         CardArg {
@@ -236,10 +268,13 @@ mod tests {
     /// 否则模型传了个空数组，用户看到的是"恢复原样"。
     #[test]
     fn empty_cards_is_rejected() {
-        let err = UpdateDashboardLayout::build(&UpdateArgs {
+        let err = UpdateDashboardLayout::build(
+            &UpdateArgs {
             cards: vec![],
             reset: false,
-        })
+            },
+            &builtin(),
+        )
         .unwrap_err();
         assert!(format!("{err}").contains("reset: true"));
     }
@@ -247,10 +282,13 @@ mod tests {
     /// 未知 id 要拒绝，并告诉模型有哪些可用。
     #[test]
     fn unknown_id_is_rejected_with_hint() {
-        let err = UpdateDashboardLayout::build(&UpdateArgs {
+        let err = UpdateDashboardLayout::build(
+            &UpdateArgs {
             cards: vec![arg("weather", true, None)],
             reset: false,
-        })
+            },
+            &builtin(),
+        )
         .unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("weather"), "{msg}");
@@ -260,10 +298,13 @@ mod tests {
     /// 同一张卡片出现两次要拦下。
     #[test]
     fn duplicate_id_is_rejected() {
-        let err = UpdateDashboardLayout::build(&UpdateArgs {
+        let err = UpdateDashboardLayout::build(
+            &UpdateArgs {
             cards: vec![arg("done", true, None), arg("done", false, None)],
             reset: false,
-        })
+            },
+            &builtin(),
+        )
         .unwrap_err();
         assert!(format!("{err}").contains("两次"));
     }
@@ -271,10 +312,13 @@ mod tests {
     /// 只写了一部分卡片：其余补回，顺序保持用户给的。
     #[test]
     fn partial_list_is_completed() {
-        let layout = UpdateDashboardLayout::build(&UpdateArgs {
+        let layout = UpdateDashboardLayout::build(
+            &UpdateArgs {
             cards: vec![arg("done", true, Some(3)), arg("composer", true, None)],
             reset: false,
-        })
+            },
+            &builtin(),
+        )
         .unwrap();
         assert_eq!(layout.cards.len(), 5, "缺的应补上");
         assert_eq!(layout.cards[0].id, "done", "用户给的顺序要保留");
@@ -284,10 +328,13 @@ mod tests {
     /// reset 忽略 cards，直接回到出厂布局。
     #[test]
     fn reset_wins_over_cards() {
-        let layout = UpdateDashboardLayout::build(&UpdateArgs {
+        let layout = UpdateDashboardLayout::build(
+            &UpdateArgs {
             cards: vec![arg("done", false, None)],
             reset: true,
-        })
+            },
+            &builtin(),
+        )
         .unwrap();
         assert_eq!(layout.cards.len(), 5);
         assert!(layout.cards.iter().all(|c| c.visible));
@@ -296,7 +343,8 @@ mod tests {
     /// 隐藏要显式写 false：省略等于"没提这张"，会被补成显示。
     #[test]
     fn hidden_card_stays_hidden() {
-        let layout = UpdateDashboardLayout::build(&UpdateArgs {
+        let layout = UpdateDashboardLayout::build(
+            &UpdateArgs {
             cards: (0..5)
                 .map(|i| {
                     let id = BUILTIN_CARDS[i].0;
@@ -304,17 +352,38 @@ mod tests {
                 })
                 .collect(),
             reset: false,
-        })
+            },
+            &builtin(),
+        )
         .unwrap();
         let tips = layout.cards.iter().find(|c| c.id == "tips").unwrap();
         assert!(!tips.visible);
+    }
+
+    /// 扩展卡片（`ext:<id>`）必须被接受：它在 available_cards 里出现，
+    /// 用户就能通过对话把它排进布局。
+    #[test]
+    fn extension_card_id_is_accepted() {
+        let mut known = builtin();
+        known.push(("ext:weather".into(), "天气".into(), "扩展提供".into()));
+        let layout = UpdateDashboardLayout::build(
+            &UpdateArgs {
+                cards: vec![arg("ext:weather", true, None), arg("composer", true, None)],
+                reset: false,
+            },
+            &known,
+        )
+        .unwrap();
+        assert_eq!(layout.cards[0].id, "ext:weather", "扩展卡片要排在最前");
+        // 内置的缺项被补回，扩展卡片保留
+        assert_eq!(layout.cards.len(), 6);
     }
 
     /// 描述文本要能让模型看懂改成了什么样。
     #[test]
     fn describe_lists_every_card() {
         let layout = crate::config::DashboardLayout::default();
-        let text = UpdateDashboardLayout::describe(&layout);
+        let text = UpdateDashboardLayout::describe(&layout, &builtin());
         assert!(text.contains("composer"));
         assert!(text.contains("新任务输入框"));
         assert_eq!(text.matches("显示").count(), 5);

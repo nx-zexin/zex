@@ -40,6 +40,32 @@ pub const DEFAULT_ENTRY: &str = "main.js";
 /// 对上游完全透明，两边都能用。
 pub const ICON: &str = "icon.svg";
 
+/// 工作台卡片的声明文件。
+///
+/// 同样走"约定文件名"而不是清单字段 —— 理由和 [`ICON`] 一模一样：
+/// 上游 `gpui-shell.json` 开了 `deny_unknown_fields`，加键会让整个清单
+/// 解析失败。用单独一个文件，`gpui-shell dev` 跑起来完全看不到它。
+///
+/// 文件存在 = 这个扩展提供一张工作台卡片。内容可省略（全默认）。
+pub const CARD: &str = "dashboard.json";
+
+/// 扩展声明的工作台卡片。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CardDecl {
+    /// 卡片标题。省略时用扩展的展示名。
+    #[serde(default)]
+    pub title: String,
+    /// 卡片高度（逻辑像素）。省略用 [`DEFAULT_CARD_HEIGHT`]。
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+/// 卡片没有声明高度时用这个。
+///
+/// 140 大约是三行文字的容器：够放一个指标 + 一行说明，
+/// 又不至于让工作台一屏只能塞两张卡。
+pub const DEFAULT_CARD_HEIGHT: u32 = 140;
+
 /// 一个已安装扩展的静态信息。
 ///
 /// 拿到它不需要加载任何脚本代码 —— 设置页列清单、显示权限，
@@ -56,6 +82,8 @@ pub struct Extension {
     pub dir: PathBuf,
     /// 清单里申请的能力。只作展示与留痕，本版不生效。
     pub request: CapabilityRequest,
+    /// 工作台卡片声明（`dashboard.json` 存在时才有）。
+    pub card: Option<CardDecl>,
     /// 图标的原始 SVG 字节（`icon.svg` 存在时才有）。
     ///
     /// 扫描时就读进来，而不是每次渲染再读盘：侧边栏一行一个图标，
@@ -316,14 +344,36 @@ fn read_one(dir: &Path) -> Result<Option<Extension>, String> {
     if entry.starts_with('/') || entry.contains("..") {
         return Err(format!("entry 必须是目录内的相对路径，收到 `{entry}`"));
     }
+    // 卡片标题省略时退回扩展名，所以先算出来再移动 name
+    let card = read_card(dir, &manifest.name);
     Ok(Some(Extension {
         id: manifest.id,
         name: manifest.name,
         entry,
         icon: read_icon(dir),
+        card,
         dir: dir.to_path_buf(),
         request: parse_request(&text),
     }))
+}
+
+/// 读 `dashboard.json`。
+///
+/// 解析失败或内容不合法都只当"没有卡片"，不让整个扩展装不上：
+/// 卡片是附加能力，缺了它应用照样能用。这一点和图标一致。
+fn read_card(dir: &Path, fallback_title: &str) -> Option<CardDecl> {
+    let text = std::fs::read_to_string(dir.join(CARD)).ok()?;
+    let mut decl: CardDecl = match serde_json::from_str(&text) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), error = %e, "dashboard.json 解析失败，当作没有卡片");
+            return None;
+        }
+    };
+    if decl.title.trim().is_empty() {
+        decl.title = fallback_title.to_string();
+    }
+    Some(decl)
 }
 
 /// 读 `icon.svg`。
@@ -420,6 +470,55 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join(MANIFEST), manifest).unwrap();
         std::fs::write(d.join(DEFAULT_ENTRY), entry_body).unwrap();
+    }
+
+    /// 没有 dashboard.json 时，扩展照常可用、只是没有卡片。
+    #[test]
+    fn card_absent_by_default() {
+        let root = temp_root("nocd");
+        write_ext(&root, "plain", r#"{"id":"plain","name":"普通应用"}"#, "export default{}");
+        let list = scan(&root);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].card.is_none());
+    }
+
+    /// 声明了 card 就读出来。
+    #[test]
+    fn card_declaration_is_read() {
+        let root = temp_root("cd");
+        write_ext(&root, "wx", r#"{"id":"wx","name":"天气"}"#, "export default{}");
+        std::fs::write(
+            root.join("wx").join(CARD),
+            r#"{"title":"今日天气","height":180}"#,
+        )
+        .unwrap();
+        let list = scan(&root);
+        let card = list[0].card.as_ref().expect("应有卡片");
+        assert_eq!(card.title, "今日天气");
+        assert_eq!(card.height, Some(180));
+    }
+
+    /// 只写 `{}` 也要能用：标题退回扩展名，高度用默认值。
+    #[test]
+    fn card_without_title_falls_back_to_name() {
+        let root = temp_root("cdname");
+        write_ext(&root, "clk", r#"{"id":"clk","name":"时钟"}"#, "export default{}");
+        std::fs::write(root.join("clk").join(CARD), "{}").unwrap();
+        let list = scan(&root);
+        let card = list[0].card.as_ref().expect("空对象也算声明");
+        assert_eq!(card.title, "时钟", "应退回扩展名");
+        assert_eq!(card.height, None);
+    }
+
+    /// 写坏的 dashboard.json 不能让整个扩展装不上 —— 卡片是附加能力。
+    #[test]
+    fn broken_card_file_does_not_break_extension() {
+        let root = temp_root("cdbad");
+        write_ext(&root, "bad", r#"{"id":"bad","name":"坏卡"}"#, "export default{}");
+        std::fs::write(root.join("bad").join(CARD), "{ this is not json").unwrap();
+        let list = scan(&root);
+        assert_eq!(list.len(), 1, "应用本身要还在");
+        assert!(list[0].card.is_none(), "卡片当作没有");
     }
 
     #[test]
@@ -533,6 +632,7 @@ mod tests {
             entry: "main.js".into(),
             dir: PathBuf::from("/tmp/x"),
             request: CapabilityRequest::default(),
+            card: None,
             icon: None,
         };
         // 前缀让"是不是扩展的会话"一眼可判

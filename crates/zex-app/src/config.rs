@@ -91,10 +91,13 @@ impl DashboardLayout {
     pub fn normalized(&self) -> DashboardLayout {
         let defaults = default_cards();
         let known: Vec<&str> = defaults.iter().map(|c| c.id.as_str()).collect();
+        // `ext:` 开头的一律保留：扩展卡片是不是真的存在，这里判断不了
+        // （要扫扩展目录，而这是每帧都会走的路）。渲染时找不到就跳过，
+        // 工具那边写入前已经校验过存在性 —— 分工是"渲染宽容、写入严格"。
         let mut out: Vec<CardSlot> = self
             .cards
             .iter()
-            .filter(|c| known.contains(&c.id.as_str()))
+            .filter(|c| known.contains(&c.id.as_str()) || c.id.starts_with("ext:"))
             .cloned()
             .collect();
         for d in defaults {
@@ -1738,18 +1741,39 @@ mod tests {
         assert_eq!(n.cards[0].id, "composer", "用户给的顺序要保留");
     }
 
-    /// 不认识的 id（扩展卸载后的残留）要丢掉，不能让它占着位置。
+    /// 不认识的 id 要丢掉，不能让它占着位置。
+    ///
+    /// 注意用**不带 `ext:` 前缀**的名字：那个前缀被视为"可能存在的扩展卡片"，
+    /// 一律保留（见 `normalized_keeps_extension_cards`）。
     #[test]
     fn normalized_drops_unknown_cards() {
         let layout = DashboardLayout {
             cards: vec![
-                CardSlot { id: "ext:gone".into(), visible: true, limit: None },
+                CardSlot { id: "legacy-thing".into(), visible: true, limit: None },
                 CardSlot { id: "done".into(), visible: true, limit: None },
             ],
         };
         let n = layout.normalized();
-        assert!(n.cards.iter().all(|c| c.id != "ext:gone"));
+        assert!(n.cards.iter().all(|c| c.id != "legacy-thing"));
         assert_eq!(n.cards.len(), 5);
+    }
+
+    /// 扩展卡片不能在内置卡片的过滤里被误伤。
+    ///
+    /// `normalized` 判断不了 `ext:` 后面那个 id 是否真的装过（要扫目录），
+    /// 所以一律保留 —— 渲染时找不到自然跳过，写入时工具会校验。
+    #[test]
+    fn normalized_keeps_extension_cards() {
+        let layout = DashboardLayout {
+            cards: vec![
+                CardSlot { id: "ext:weather".into(), visible: true, limit: None },
+                CardSlot { id: "composer".into(), visible: true, limit: None },
+            ],
+        };
+        let n = layout.normalized();
+        assert!(n.cards.iter().any(|c| c.id == "ext:weather"), "扩展卡片要保留");
+        assert_eq!(n.cards[0].id, "ext:weather", "顺序也不能变");
+        assert_eq!(n.cards.len(), 6, "内置 5 张 + 扩展 1 张");
     }
 
     /// 布局要能往返：顺序和显隐都被记住。
