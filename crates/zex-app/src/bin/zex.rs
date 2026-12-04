@@ -1146,6 +1146,16 @@ struct ChatView {
     /// 建它就要起一个 QuickJS VM（十几 MiB 内存），所以不跟着启动走 ——
     /// 绝大多数会话用不到扩展。
     ext_host: Option<std::rc::Rc<zex_extension::ExtensionHost>>,
+    /// 工作台上已挂载的扩展卡片：扩展 id → 脚本视图。
+    ///
+    /// 和右侧面板各自持有一份视图实例，不共用：同一个 `ScriptView`
+    /// 只能渲染在一处（同时挂两处会共享状态、各自布局，行为不可预期）。
+    dashboard_card_views: std::collections::HashMap<String, gpui::Entity<zex_extension::ScriptView>>,
+    /// 卡片挂载失败的说明：扩展 id → 错误文本。
+    ///
+    /// 单独存而不是塞进视图：挂载失败根本没有视图可挂错误横幅，
+    /// 得在卡片位置显示一段文字，否则用户看到的是一块空白。
+    dashboard_card_errors: std::collections::HashMap<String, String>,
     /// 右侧子智能体面板的宽度（像素，可拖拽）。
     subagent_panel_width: f32,
     /// 正在拖面板边框。
@@ -1674,6 +1684,8 @@ impl ChatView {
             extensions: zex_extension::scan_default(),
             ext_mtimes: std::collections::HashMap::new(),
             ext_host: None,
+            dashboard_card_views: std::collections::HashMap::new(),
+            dashboard_card_errors: std::collections::HashMap::new(),
             subagent_panel_width: DEFAULT_PANEL_WIDTH,
             subagent_resizing: false,
             subagent_drag_origin: (0.0, 0.0),
@@ -6582,8 +6594,13 @@ impl ChatView {
         }
     }
 
-    fn render_dashboard(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use zex_store::tasks::TaskStatus;
+
+        // 先把扩展卡片的视图对齐到当前布局，再渲染。
+        // 放在最前面而不是每张卡片里现挂：挂载会动 schema 和脚本状态，
+        // 夹在渲染循环里容易踩到借用和重入
+        self.sync_dashboard_cards(window, cx);
 
         let running: Vec<_> = self
             .tasks
@@ -6670,11 +6687,163 @@ impl ChatView {
                 "tips" if all_empty => {
                     col = col.child(self.render_empty_tips());
                 }
+                other if other.starts_with("ext:") => {
+                    let ext_id = &other["ext:".len()..];
+                    col = col.child(self.render_ext_card(ext_id));
+                }
                 _ => {}
             }
         }
 
         col.into_any_element()
+    }
+
+    /// 让工作台上的扩展卡片视图与布局一致。
+    ///
+    /// 只挂缺的、卸多余的，已经挂好的不动 —— 每次重挂会丢脚本内部状态
+    /// （滚动位置、输入框内容），用户会看到卡片"闪一下回到初始"。
+    fn sync_dashboard_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let layout = self.config.dashboard.normalized();
+        let wanted: Vec<String> = layout
+            .visible()
+            .filter_map(|s| s.id.strip_prefix("ext:").map(str::to_string))
+            .collect();
+
+        // 不再显示的卸掉：留着白占脚本堆和 VM 引用
+        self.dashboard_card_views.retain(|id, _| wanted.contains(id));
+        self.dashboard_card_errors.retain(|id, _| wanted.contains(id));
+
+        if wanted.is_empty() {
+            return;
+        }
+
+        // 宿主按需建：一个 QuickJS VM 十几 MiB 常驻，布局里没有扩展卡片
+        // 就完全不该付这份成本（上面已经提前 return 了）
+        if self.ext_host.is_none() {
+            let bridge = zex_extension::AgentBridge::new(self.cmd_tx.clone());
+            match zex_extension::ExtensionHost::new(cx, bridge) {
+                Ok(h) => {
+                    sync_grants(&h, &self.config);
+                    self.ext_host = Some(std::rc::Rc::new(h));
+                }
+                Err(e) => {
+                    // 运行时起不来是个全局问题，所有扩展卡片都受影响
+                    for id in &wanted {
+                        self.dashboard_card_errors
+                            .insert(id.clone(), format!("扩展运行时无法初始化：{e}"));
+                    }
+                    return;
+                }
+            }
+        }
+
+        tracing::debug!(待挂 = ?wanted, "工作台扩展卡片同步");
+        for id in &wanted {
+            if self.dashboard_card_views.contains_key(id) {
+                continue;
+            }
+            let Some(ext) = self.extensions.iter().find(|e| &e.id == id).cloned() else {
+                tracing::warn!(id, 已装 = ?self.extensions.iter().map(|e| &e.id).collect::<Vec<_>>(), "找不到扩展");
+                self.dashboard_card_errors
+                    .insert(id.clone(), format!("扩展「{id}」没有安装"));
+                continue;
+            };
+            let Some(host) = self.ext_host.clone() else {
+                self.dashboard_card_errors
+                    .insert(id.clone(), "扩展运行时还没初始化".to_string());
+                continue;
+            };
+            match host.mount(&ext, window, cx) {
+                Ok(v) => {
+                    tracing::info!(id, "工作台卡片已挂载");
+                    self.dashboard_card_views.insert(id.clone(), v);
+                    self.dashboard_card_errors.remove(id);
+                }
+                Err(e) => {
+                    tracing::warn!(id, error = %e, "工作台卡片挂载失败");
+                    // 单个卡片挂不上不能影响其它卡片，更不能让工作台起不来
+                    self.dashboard_card_errors.insert(id.clone(), e.to_string());
+                }
+            }
+        }
+    }
+
+    /// 一张扩展卡片：标题栏 + 定高内容区。
+    fn render_ext_card(&self, ext_id: &str) -> AnyElement {
+        let decl = self
+            .extensions
+            .iter()
+            .find(|e| e.id == ext_id)
+            .and_then(|e| e.card.clone());
+        let title = decl
+            .as_ref()
+            .map(|d| d.title.clone())
+            .unwrap_or_else(|| ext_id.to_string());
+        let height = decl
+            .as_ref()
+            .and_then(|d| d.height)
+            .unwrap_or(zex_extension::catalog::DEFAULT_CARD_HEIGHT);
+
+        // 内容：视图 → 错误占位 → 未挂载占位
+        let body: AnyElement = if let Some(err) = self.dashboard_card_errors.get(ext_id) {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .justify_center()
+                .px_3()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_muted))
+                        .child("这张卡片没能加载"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette().text_dim))
+                        .child(err.clone()),
+                )
+                .into_any_element()
+        } else if let Some(view) = self.dashboard_card_views.get(ext_id) {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(view.clone())
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(palette().text_dim))
+                .child("正在加载…")
+                .into_any_element()
+        };
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(palette().border_soft))
+            .bg(rgb(palette().bg_tool))
+            .overflow_hidden()
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette().text_muted))
+                    .child(title),
+            )
+            .child(div().h(px(height as f32)).w_full().child(body))
+            .into_any_element()
     }
 
     /// 空工作台的引导块。
