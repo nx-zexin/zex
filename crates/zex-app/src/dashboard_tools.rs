@@ -182,13 +182,21 @@ impl UpdateDashboardLayout {
             .iter()
             .map(|(id, name, about)| (id.to_string(), name.to_string(), about.to_string()))
             .collect();
+        // 装了 dashboard.json 的是卡片；没有的按"应用"挂载 ——
+        // 应用是整屏界面，放进来要占满一行
         for ext in zex_extension::scan_default() {
-            let Some(card) = &ext.card else { continue };
-            out.push((
-                format!("ext:{}", ext.id),
-                card.title.clone(),
-                format!("扩展「{}」提供的工作台卡片", ext.name),
-            ));
+            match &ext.card {
+                Some(card) => out.push((
+                    format!("ext:{}", ext.id),
+                    card.title.clone(),
+                    format!("扩展「{}」提供的工作台卡片", ext.name),
+                )),
+                None => out.push((
+                    format!("app:{}", ext.id),
+                    ext.name.clone(),
+                    format!("扩展应用「{}」的完整界面（占整行）", ext.name),
+                )),
+            }
         }
         out
     }
@@ -241,7 +249,9 @@ impl Tool for UpdateDashboardLayout {
          - `failed` 需要处理（失败的任务），没有时整块不出现\n\
          - `running` 正在执行，没有时整块不出现\n\
          - `done` 最近完成，默认最多 8 条，可用 limit 改\n\
-         - `tips` 三句示例引导，只在一条任务都没有时出现\n\n\
+         - `tips` 三句示例引导，只在一条任务都没有时出现\n\
+         扩展有两种：`ext:<id>` 是扩展自带的小卡片（默认半行），\
+         `app:<id>` 是把扩展的完整界面嵌进来（默认整行、更高）。\n\n\
          传**完整**布局（从上到下的顺序）。没列出的卡片会被补回默认位置，\
          所以想隐藏某张要显式写 visible: false，不能靠省略。\n\
          每张卡片可用 width 指定占几列（1..=6）：6 是整行，3 是半行，\

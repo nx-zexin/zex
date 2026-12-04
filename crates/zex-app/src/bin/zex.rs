@@ -69,6 +69,12 @@ const USER_FONT: f32 = 14.5;
 ///
 /// 再宽，长段落一眼扫不完，视线要在两端来回跑。
 const CONTENT_MAX_W: f32 = 960.0;
+
+/// 工作台里嵌一个完整应用时的默认高度（逻辑像素）。
+///
+/// 应用是整屏界面，塞进 140px 的卡片高度里等于什么都看不见；
+/// 360 大约是"能用，但还留得下工作台其它内容"的折中。
+const APP_PANEL_HEIGHT: u32 = 360;
 /// 信息流左侧那一列定位刻度的宽度。
 ///
 /// 输入框要让开这一列，才能和正文左边缘对齐 —— 所以它得是个常量，
@@ -6755,8 +6761,8 @@ impl ChatView {
                     Some(self.render_task_section("最近完成", shown, cx))
                 }
                 "tips" if all_empty => Some(self.render_empty_tips()),
-                other if other.starts_with("ext:") => {
-                    let ext_id = &other["ext:".len()..];
+                other if other.starts_with("ext:") || other.starts_with("app:") => {
+                    let ext_id = other.split_once(':').map(|(_, id)| id).unwrap_or(other);
                     Some(self.render_ext_card(ext_id))
                 }
                 _ => None,
@@ -6803,9 +6809,15 @@ impl ChatView {
     /// （滚动位置、输入框内容），用户会看到卡片"闪一下回到初始"。
     fn sync_dashboard_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let layout = self.config.dashboard.normalized();
+        // `ext:` 是扩展卡片，`app:` 是整个扩展应用 —— 挂载方式相同，
+        // 区别只在渲染时的默认尺寸
         let wanted: Vec<String> = layout
             .visible()
-            .filter_map(|s| s.id.strip_prefix("ext:").map(str::to_string))
+            .filter_map(|s| {
+                s.id.strip_prefix("ext:")
+                    .or_else(|| s.id.strip_prefix("app:"))
+                    .map(str::to_string)
+            })
             .collect();
 
         // 不再显示的卸掉：留着白占脚本堆和 VM 引用
@@ -6879,11 +6891,24 @@ impl ChatView {
         let title = decl
             .as_ref()
             .map(|d| d.title.clone())
+            // 应用没有 `dashboard.json`，标题用扩展的显示名而不是 id
+            .or_else(|| {
+                self.extensions
+                    .iter()
+                    .find(|e| e.id == ext_id)
+                    .map(|e| e.name.clone())
+            })
             .unwrap_or_else(|| ext_id.to_string());
         let height = decl
             .as_ref()
             .and_then(|d| d.height)
-            .unwrap_or(zex_extension::catalog::DEFAULT_CARD_HEIGHT);
+            // 没有 `dashboard.json` 说明挂的是一个完整应用：给它一整屏的高度，
+            // 否则界面挤在 140px 里什么都看不见
+            .unwrap_or(if decl.is_none() {
+                APP_PANEL_HEIGHT
+            } else {
+                zex_extension::catalog::DEFAULT_CARD_HEIGHT
+            });
         // 没有声明（老卡片）时照旧显示标题栏
         let show_header = decl.as_ref().map(|d| d.header).unwrap_or(true);
 
@@ -6949,8 +6974,15 @@ impl ChatView {
                     .child(title),
             );
         }
-        card.child(div().h(px(height as f32)).w_full().child(body))
-            .into_any_element()
+        // 卡片按声明高度画（省地方）；应用用 `min_h` 撑开 ——
+        // 它的界面高度是脚本定的，硬裁只会切掉按钮
+        let area = div().w_full().child(body);
+        let area = if decl.is_none() {
+            area.min_h(px(height as f32))
+        } else {
+            area.h(px(height as f32))
+        };
+        card.child(area).into_any_element()
     }
 
     /// 空工作台的引导块。

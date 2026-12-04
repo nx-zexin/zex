@@ -103,7 +103,11 @@ impl DashboardLayout {
         let mut out: Vec<CardSlot> = self
             .cards
             .iter()
-            .filter(|c| known.contains(&c.id.as_str()) || c.id.starts_with("ext:"))
+            .filter(|c| {
+                known.contains(&c.id.as_str())
+                    || c.id.starts_with("ext:")
+                    || c.id.starts_with("app:")
+            })
             .cloned()
             .collect();
         for d in defaults {
@@ -145,8 +149,8 @@ pub const DEFAULT_ROW_HEIGHT: u16 = 200;
 
 /// 一张卡片默认占几列。
 ///
-/// 内置卡片（输入框、任务列表）默认整行：它们内容宽，并排会挤成一条缝。
-/// 扩展卡片默认半行（3 列）：小部件本来就该能并排。
+/// 内置卡片和扩展应用默认整行：前者内容宽，后者本来就是一整屏的界面。
+/// 扩展卡片（`ext:`）默认半行（3 列）：小部件本来就该能并排。
 pub fn default_columns(id: &str) -> u8 {
     if id.starts_with("ext:") {
         3
