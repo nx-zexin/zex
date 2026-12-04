@@ -18,7 +18,7 @@ export default class UsageCard extends View {
       .size_full()
       .gap(6)
       .p(14)
-      .bg(c.background)
+      
       .child(div().text_xs().text_color(c.muted_foreground).child("今日用量"))
       .child(div().text_lg().text_color(c.foreground).child(usage.messages + " 条"))
       .child(
