@@ -57,6 +57,83 @@ pub struct ProviderEntry {
 }
 
 /// `config.json` 的结构。
+/// 工作台布局。
+///
+/// `cards` 里的顺序就是屏幕上的顺序。空列表等于"用默认布局" ——
+/// 这样老配置（没有这个字段）和新装的环境行为一致。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DashboardLayout {
+    #[serde(default)]
+    pub cards: Vec<CardSlot>,
+}
+
+impl Default for DashboardLayout {
+    fn default() -> Self {
+        Self {
+            cards: default_cards(),
+        }
+    }
+}
+
+impl DashboardLayout {
+    /// 可见的卡片，按布局顺序。
+    pub fn visible(&self) -> impl Iterator<Item = &CardSlot> {
+        self.cards.iter().filter(|c| c.visible)
+    }
+
+    /// 把配置里的列表补全成完整的一份。
+    ///
+    /// 两件事都要做：
+    /// - 丢掉不认识的 id（旧版本删掉的卡片、扩展卸载后的残留）
+    /// - 补上缺的默认卡片（配置文件更旧，或用户手改漏了一项）
+    ///
+    /// 不做这一步的话，少一项就等于那张卡片凭空消失，用户会以为坏了。
+    pub fn normalized(&self) -> DashboardLayout {
+        let defaults = default_cards();
+        let known: Vec<&str> = defaults.iter().map(|c| c.id.as_str()).collect();
+        let mut out: Vec<CardSlot> = self
+            .cards
+            .iter()
+            .filter(|c| known.contains(&c.id.as_str()))
+            .cloned()
+            .collect();
+        for d in defaults {
+            if !out.iter().any(|c| c.id == d.id) {
+                out.push(d);
+            }
+        }
+        DashboardLayout { cards: out }
+    }
+}
+
+/// 布局里的一张卡片。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CardSlot {
+    /// 卡片 id。内置卡片是固定几个名字；扩展卡片是 `ext:<应用id>`。
+    pub id: String,
+    #[serde(default = "yes")]
+    pub visible: bool,
+    /// 列表类卡片最多显示几条。`None` 用卡片自己的默认值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// 内置卡片的出厂顺序。
+fn default_cards() -> Vec<CardSlot> {
+    ["composer", "failed", "running", "done", "tips"]
+        .into_iter()
+        .map(|id| CardSlot {
+            id: id.to_string(),
+            visible: true,
+            limit: None,
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileConfig {
     /// 所有 provider。
@@ -129,6 +206,13 @@ pub struct FileConfig {
     /// "忽略这一项、退回默认位置"，而不是整个配置解析失败。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ext_placements: BTreeMap<String, String>,
+
+    /// 工作台布局：哪些卡片、什么顺序、显不显示。
+    ///
+    /// 存整个列表而不是只存"隐藏了哪些"：顺序也是用户会改的东西，
+    /// 而缺省列表随版本变化 —— 只记差异的话，旧配置遇到新卡片会漏掉它。
+    #[serde(default)]
+    pub dashboard: DashboardLayout,
 
     /// 侧栏「应用」那一栏是否折叠。
     ///
@@ -1618,6 +1702,66 @@ mod tests {
                 p.name
             );
         }
+    }
+
+    /// 出厂布局：五张卡片、都可见、顺序固定。
+    #[test]
+    fn default_dashboard_has_five_visible_cards() {
+        let d = DashboardLayout::default();
+        let ids: Vec<&str> = d.cards.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["composer", "failed", "running", "done", "tips"]);
+        assert!(d.cards.iter().all(|c| c.visible));
+    }
+
+    /// 老配置没有这个字段 → 用默认布局，不能解析失败。
+    #[test]
+    fn missing_dashboard_is_fine() {
+        let text = r#"{"providers":{},"mcp_servers":{}}"#;
+        let cfg: FileConfig = serde_json::from_str(text).unwrap();
+        assert_eq!(cfg.dashboard.cards.len(), 5);
+    }
+
+    /// 用户只写了部分卡片：缺的要补回来，否则那张卡片凭空消失。
+    #[test]
+    fn normalized_restores_missing_cards() {
+        let layout = DashboardLayout {
+            cards: vec![CardSlot {
+                id: "composer".into(),
+                visible: true,
+                limit: None,
+            }],
+        };
+        let n = layout.normalized();
+        assert_eq!(n.cards.len(), 5, "其余四张应被补上");
+        assert_eq!(n.cards[0].id, "composer", "用户给的顺序要保留");
+    }
+
+    /// 不认识的 id（扩展卸载后的残留）要丢掉，不能让它占着位置。
+    #[test]
+    fn normalized_drops_unknown_cards() {
+        let layout = DashboardLayout {
+            cards: vec![
+                CardSlot { id: "ext:gone".into(), visible: true, limit: None },
+                CardSlot { id: "done".into(), visible: true, limit: None },
+            ],
+        };
+        let n = layout.normalized();
+        assert!(n.cards.iter().all(|c| c.id != "ext:gone"));
+        assert_eq!(n.cards.len(), 5);
+    }
+
+    /// 布局要能往返：顺序和显隐都被记住。
+    #[test]
+    fn dashboard_survives_round_trip() {
+        let mut cfg = FileConfig::default();
+        cfg.dashboard.cards.reverse();
+        cfg.dashboard.cards[0].visible = false;
+        cfg.dashboard.cards[0].limit = Some(3);
+        let text = serde_json::to_string(&cfg).unwrap();
+        let back: FileConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.dashboard.cards[0].id, "tips");
+        assert!(!back.dashboard.cards[0].visible);
+        assert_eq!(back.dashboard.cards[0].limit, Some(3));
     }
 
     #[test]
