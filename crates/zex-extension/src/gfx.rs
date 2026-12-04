@@ -17,13 +17,18 @@
 //!
 //! 坐标是相对 canvas 左上角的逻辑像素。
 
+use gpui_shell::anyhow::Result;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui_shell::anyhow::Result;
 use gpui_shell::gpui::{
     AnyElement, Background, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder,
-    ParentElement, Pixels, Point, Styled, Window, canvas, div, point, px, rgb, rgba, size,
+    ParentElement, Pixels, Point, RenderImage, Styled, Window, canvas, div, point, px, rgb,
+    rgba, size,
 };
+use image::Frame;
+use smallvec::SmallVec;
 use gpui_shell::{
     COMPONENT_REGISTRY_API_VERSION, ArgumentDescriptor, ArgumentSchema, ComponentArgument,
     ComponentDescriptor, ComponentMaterializer, ComponentPayload, ComponentRegistry,
@@ -89,6 +94,35 @@ fn number_method(name: &'static str) -> MethodDescriptor {
     .with_documentation(doc)
 }
 
+thread_local! {
+    /// 解码过的图片。按路径缓存：每帧重新解码一张卡片会非常卡。
+    static IMAGE_CACHE: RefCell<HashMap<String, Arc<RenderImage>>> = RefCell::new(HashMap::new());
+}
+
+/// 读文件并解码成 gpui 能画的图。
+///
+/// 失败返回 `None` 而不是报错：卡片里一张图读不出来，其余照画不误。
+fn load_image(path: &str) -> Option<Arc<RenderImage>> {
+    if let Some(cached) = IMAGE_CACHE.with(|c| c.borrow().get(path).cloned()) {
+        return Some(cached);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let decoded = image::load_from_memory(&bytes).ok()?;
+    // gpui 的 `RenderImage` 按 **BGRA** 解释像素，`to_rgba8()` 给的是 RGBA。
+    // 不换序的话红蓝互换，青色的图会画成黄绿色。
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for pixel in rgba.pixels() {
+        bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    }
+    let buffer = image::ImageBuffer::from_raw(width, height, bgra)?;
+    let frame = Frame::new(buffer);
+    let image = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
+    IMAGE_CACHE.with(|c| c.borrow_mut().insert(path.to_string(), image.clone()));
+    Some(image)
+}
+
 struct CanvasMaterializer;
 
 impl ComponentMaterializer for CanvasMaterializer {
@@ -111,9 +145,30 @@ impl ComponentMaterializer for CanvasMaterializer {
 
         // 解析失败就画成空画布：一张图没了，不该连累整个界面
         let ops: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+        // prepaint 阶段（还有 `App`）把图解码好：paint 阶段拿不到 App
+        let image_sources: Vec<(usize, String)> = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| op.get("t").and_then(Value::as_str) == Some("image"))
+            .filter_map(|(index, op)| {
+                op.get("src")
+                    .and_then(Value::as_str)
+                    .map(|src| (index, src.to_string()))
+            })
+            .collect();
+
+        let painted = ops.clone();
         let element = canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| paint(&ops, bounds, window),
+            move |_, _, _| {
+                let mut loaded: HashMap<usize, Arc<RenderImage>> = HashMap::new();
+                for (index, src) in &image_sources {
+                    if let Some(image) = load_image(src) {
+                        loaded.insert(*index, image);
+                    }
+                }
+                loaded
+            },
+            move |bounds, loaded, window, _| paint(&painted, &loaded, bounds, window),
         );
 
         let mut wrapper = div();
@@ -128,8 +183,13 @@ impl ComponentMaterializer for CanvasMaterializer {
 }
 
 /// 把一条指令画到窗口上。
-fn paint(ops: &[Value], bounds: Bounds<Pixels>, window: &mut Window) {
-    for op in ops {
+fn paint(
+    ops: &[Value],
+    images: &HashMap<usize, Arc<RenderImage>>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    for (index, op) in ops.iter().enumerate() {
         match op.get("t").and_then(Value::as_str).unwrap_or_default() {
             "clear" => {
                 if let Some(color) = fill_of(op) {
@@ -162,6 +222,17 @@ fn paint(ops: &[Value], bounds: Bounds<Pixels>, window: &mut Window) {
                         window.paint_path(path, color);
                     }
                 }
+            }
+            "image" => {
+                let Some(data) = images.get(&index).cloned() else {
+                    continue;
+                };
+                let area = Bounds::new(
+                    at(bounds, num(op, "x"), num(op, "y")),
+                    size(px(num(op, "w")), px(num(op, "h"))),
+                );
+                // 画不出图片不该打断整帧：其余的图照样画
+                let _ = window.paint_image(area, area, Corners::all(px(num(op, "r"))), data, 0, false);
             }
             "path" => {
                 let Some(d) = op.get("d").and_then(Value::as_str) else {
