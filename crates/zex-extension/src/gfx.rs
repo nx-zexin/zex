@@ -126,7 +126,7 @@ fn load_image(path: &str) -> Option<Arc<RenderImage>> {
 struct CanvasMaterializer;
 
 impl ComponentMaterializer for CanvasMaterializer {
-    fn materialize(&self, mut request: MaterializeRequest<'_>) -> Result<AnyElement> {
+    fn materialize(&self, request: MaterializeRequest<'_>) -> Result<AnyElement> {
         let mut width: Option<f32> = None;
         let mut height: Option<f32> = None;
         let mut raw = String::new();
