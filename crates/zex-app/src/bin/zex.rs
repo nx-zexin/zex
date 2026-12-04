@@ -74,6 +74,12 @@ const CONTENT_MAX_W: f32 = 960.0;
 /// 输入框要让开这一列，才能和正文左边缘对齐 —— 所以它得是个常量，
 /// 不能在两处各写一个数字。
 const NAV_RAIL_W: f32 = 34.0;
+/// 导航条每条刻度占的高度：6px 行高 + 4px 间距。
+const RAIL_ROW_H: f32 = 10.0;
+/// 滑动窗口最多显示几条刻度。
+const RAIL_MAX: usize = 30;
+/// 翻页按钮一次移动几条。
+const RAIL_STEP: usize = 10;
 /// 信息流每行左右的内边距。
 const FEED_PAD_X: f32 = 32.0;
 
@@ -1050,6 +1056,12 @@ struct ChatView {
     /// 用状态字段而不是 `group_hover`：那个是组件库的样式机制，实测改宽度
     /// 不生效（改 `visible` 却可以），只能自己记状态重绘。
     hovered_mark: Option<usize>,
+    /// 导航条滑动窗口的起始位置（第几条用户输入）。
+    ///
+    /// `None` = 跟随阅读位置。用户点过上下按钮之后变成 `Some`，窗口就钉在
+    /// 那里不动 —— 他要翻的是"别处"，不该被滚动位置拽回去。等他读到窗口
+    /// 覆盖范围之外，会自动回到跟随（判断在渲染时做，不改状态）。
+    rail_manual_start: Option<usize>,
     /// 哪些卡片被**收起**了（默认展开的那些：工具组本身）。
     ///
     /// 只到组这一层：组内的每一步仍然默认折叠，点开才看命令与输出。
@@ -1627,6 +1639,7 @@ impl ChatView {
             expanded_tools: std::collections::HashSet::new(),
             collapsed_tools: std::collections::HashSet::new(),
             hovered_mark: None,
+            rail_manual_start: None,
             automations: Vec::new(),
             automation_draft: None,
             automation_selected: None,
@@ -13532,7 +13545,7 @@ impl ChatView {
     ///
     /// 只在有两条以上用户输入时出现：一条的时候它没有任何导航价值，
     /// 出现在那儿只是白占一列宽度。
-    fn render_nav_rail(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_nav_rail(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let marks: Vec<(usize, String)> = self
             .messages
             .iter()
@@ -13563,22 +13576,52 @@ impl ChatView {
             .flex()
             .flex_col()
             .items_end()
-            // 垂直居中：从顶部往下排的话，短横全挤在屏幕上半截，
-            // 而"消息流滚到哪儿了"这件事上下对称才好对位置
-            .justify_center()
-            .gap_1()
             .pr(px(2.0))
             .overflow_hidden();
 
-        if marks.len() < 2 {
+        let n = marks.len();
+        if n < 2 {
             // 占住宽度，免得只有一条输入时正文左右跳一下
             return rail.into_any_element();
         }
 
-        for (idx, text) in marks {
+        // 一屏能放多少条：视口高度 × 0.78 大致是消息区（上面有标题栏，
+        // 下面有输入框）。再给上下两个翻页按钮各留 22px。
+        //
+        // 不写死 30：小窗口里 30 条根本放不下，硬塞就会重演"刻度溢出"。
+        let avail = (window.viewport_size().height.as_f32() * 0.78).max(240.0);
+        let cap = (((avail - 44.0) / RAIL_ROW_H).floor() as usize).clamp(2, RAIL_MAX);
+        let w = cap.min(n);
+
+        // 现在读到第几条，用它决定窗口落在哪儿
+        let vis = self.scroller.read(cx).logical_scroll_top().item_ix;
+        let vis_pos = marks.iter().rposition(|(i, _)| *i <= vis).unwrap_or(0);
+        let following = self.scroller.read(cx).is_following_tail();
+
+        // 用户翻过页、而且当前阅读点仍在他的窗口里，就听他的；
+        // 一旦读到窗口外面，说明他换地方了，窗口跟过去。
+        // 这样"翻回去看几眼"和"继续跟着读"不会互相打架。
+        let start = rail_window_start(n, w, vis_pos, following, self.rail_manual_start);
+
+        if start > 0 {
+            rail = rail.child(self.render_rail_step(true, start, n, w, cx));
+        }
+
+        let mut ticks = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_end()
+            // 条数少于窗口时上下对称：位置感靠居中才有
+            .justify_center()
+            .gap_1();
+
+        for (idx, text) in marks[start..start + w].iter().cloned() {
             // 气泡里只放开头一段：完整内容看正文去，这里只是"哪一句"的提示
             let preview: String = text.chars().take(160).collect();
-            rail = rail.child(
+            ticks = ticks.child(
                 div()
                     .w_full()
                     .h(px(6.0))
@@ -13723,7 +13766,56 @@ impl ChatView {
                     }),
             );
         }
+        rail = rail.child(ticks);
+
+        if start + w < n {
+            rail = rail.child(self.render_rail_step(false, start, n, w, cx));
+        }
+
         rail.into_any_element()
+    }
+
+    /// 导航条滑动窗口的翻页按钮。
+    ///
+    /// 上/下各一个，点一次挪 [`RAIL_STEP`] 条。到边界时对应的按钮
+    /// 根本不渲染 —— 画一个点不动的灰按钮，不如不占那一行。
+    fn render_rail_step(
+        &self,
+        up: bool,
+        start: usize,
+        n: usize,
+        w: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let target = if up {
+            start.saturating_sub(RAIL_STEP)
+        } else {
+            (start + RAIL_STEP).min(n.saturating_sub(w))
+        };
+        div()
+            .w_full()
+            .h(px(20.0))
+            .flex()
+            .items_center()
+            .justify_end()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
+                    this.rail_manual_start = Some(target);
+                    cx.notify();
+                }),
+            )
+            .child(
+                Icon::new(if up {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .text_size(px(11.0))
+                .text_color(rgb(palette().text_dim)),
+            )
+            .into_any_element()
     }
 
     /// 浮在右下角的完成提示。
@@ -13968,7 +14060,7 @@ impl Render for ChatView {
                         .flex()
                         // 浮标要绝对定位到消息流底部中央，得有个定位参照
                         .relative()
-                        .child(self.render_nav_rail(cx))
+                        .child(self.render_nav_rail(window, cx))
                         .child(feed);
 
                     // 只有"没贴在底部"时才浮出来 —— 一直在的话，
@@ -14219,6 +14311,91 @@ impl Render for ChatView {
 /// 0.55 是"图还看得出是图、但已经明显磨砂"的位置：再低就只剩一张糊照片，
 /// 再高就和纯色侧栏没区别了。
 const GLASS_FOG: f32 = 0.55;
+
+/// 计算导航条滑动窗口的起点。
+///
+/// 三条规则的优先级是有讲究的：
+///
+/// 1. 用户翻过页、而且当前阅读点仍在他的窗口里 → 听他的，别把他拽回来；
+/// 2. 读在末尾（跟着最新消息走）→ 窗口贴最后 `w` 条；
+/// 3. 其余情况 → 让当前阅读点落在窗口中间，上下都留余量。
+///
+/// 抽成纯函数是为了能测：这几种情况在界面上很难手工复现（要制造
+/// 94 条消息再滚到特定位置），而算错了用户会直接看到导航跳错地方。
+fn rail_window_start(
+    n: usize,
+    w: usize,
+    vis_pos: usize,
+    following: bool,
+    manual: Option<usize>,
+) -> usize {
+    if n == 0 || w == 0 {
+        return 0;
+    }
+    let max = n.saturating_sub(w);
+    match manual {
+        // 手动位置还盖着当前阅读点：说明用户就在这一带看
+        Some(m) if vis_pos >= m && vis_pos < m + w => m.min(max),
+        _ if following => max,
+        _ => vis_pos.saturating_sub(w / 2).min(max),
+    }
+}
+
+#[cfg(test)]
+mod rail_window_tests {
+    use super::rail_window_start;
+
+    /// 读在末尾：窗口贴最后 w 条，上按钮该出现。
+    #[test]
+    fn tail_shows_last_window() {
+        // 94 条消息、一屏 30 条、正处在末尾
+        assert_eq!(rail_window_start(94, 30, 93, true, None), 64);
+    }
+
+    /// 读在开头：窗口回到 0，上按钮消失、下按钮出现。
+    #[test]
+    fn top_shows_first_window() {
+        assert_eq!(rail_window_start(94, 30, 0, false, None), 0);
+    }
+
+    /// 读在中间：当前条落在窗口中央，上下都有余量。
+    #[test]
+    fn middle_centers_current_item() {
+        // 第 50 条居中 → 起点 35，覆盖 35..65
+        assert_eq!(rail_window_start(94, 30, 50, false, None), 35);
+    }
+
+    /// 用户手动翻过页、而且他还在那一带看 → 尊重他的位置。
+    #[test]
+    fn manual_position_is_kept_while_visible() {
+        assert_eq!(rail_window_start(94, 30, 35, false, Some(30)), 30);
+    }
+
+    /// 用户读到手动窗口之外了 → 放弃手动位置，跟过去。
+    ///
+    /// 少了这条，用户滚回顶部后导航条还钉在中间，等于坏了。
+    #[test]
+    fn manual_position_yields_after_reading_away() {
+        assert_eq!(rail_window_start(94, 30, 5, false, Some(30)), 0);
+    }
+
+    /// 手动位置超过最大起点（比如屏幕变高、一屏能放更多条）时夹回合法范围。
+    ///
+    /// 这里 vis 落在 [80, 110) 里，才会走"尊重手动位置"那条分支；
+    /// 不落在里面就没得夹，会直接跟读。
+    #[test]
+    fn manual_position_is_clamped() {
+        assert_eq!(rail_window_start(94, 30, 85, false, Some(80)), 64);
+    }
+
+    /// 消息不够一屏时窗口起点恒为 0，不出现负值。
+    #[test]
+    fn short_history_never_goes_negative() {
+        assert_eq!(rail_window_start(10, 30, 9, true, None), 0);
+        assert_eq!(rail_window_start(0, 30, 0, true, None), 0);
+        assert_eq!(rail_window_start(5, 0, 0, true, None), 0);
+    }
+}
 
 /// 斜杠命令表。菜单渲染和键盘导航都用它。
 const SLASH_COMMANDS: &[(&str, &str)] = &[
