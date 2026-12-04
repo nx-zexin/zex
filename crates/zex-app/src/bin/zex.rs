@@ -6766,10 +6766,14 @@ impl ChatView {
             grid = grid.child(
                 div()
                     .col_span(slot.columns() as u16)
-                    // 等高：网格的意义就在这，参差不齐就不成网格了
-                    .h(px(row_h))
+                    // `min_h` 而不是 `h`：内容比行高短时按行高对齐，
+                    // 比行高长时让它自己长高，而不是把下半截剪掉。
+                    //
+                    // 网格是 CSS Grid，同一行的行高由最高的一张决定，
+                    // 所以撑高的只会是它自己所在那一行 —— 任务列表
+                    // 独占整行，不会连累旁边的概览卡片。
+                    .min_h(px(row_h))
                     .w_full()
-                    .overflow_hidden()
                     .child(card),
             );
         }
