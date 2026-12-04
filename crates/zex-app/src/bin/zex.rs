@@ -6762,8 +6762,9 @@ impl ChatView {
                 }
                 "tips" if all_empty => Some(self.render_empty_tips()),
                 other if other.starts_with("ext:") || other.starts_with("app:") => {
+                    let is_app = other.starts_with("app:");
                     let ext_id = other.split_once(':').map(|(_, id)| id).unwrap_or(other);
-                    Some(self.render_ext_card(ext_id))
+                    Some(self.render_ext_card(ext_id, is_app))
                 }
                 _ => None,
             };
@@ -6882,7 +6883,7 @@ impl ChatView {
     }
 
     /// 一张扩展卡片：标题栏 + 定高内容区。
-    fn render_ext_card(&self, ext_id: &str) -> AnyElement {
+    fn render_ext_card(&self, ext_id: &str, is_app: bool) -> AnyElement {
         let decl = self
             .extensions
             .iter()
@@ -6899,16 +6900,13 @@ impl ChatView {
                     .map(|e| e.name.clone())
             })
             .unwrap_or_else(|| ext_id.to_string());
-        let height = decl
-            .as_ref()
-            .and_then(|d| d.height)
-            // 没有 `dashboard.json` 说明挂的是一个完整应用：给它一整屏的高度，
-            // 否则界面挤在 140px 里什么都看不见
-            .unwrap_or(if decl.is_none() {
-                APP_PANEL_HEIGHT
-            } else {
-                zex_extension::catalog::DEFAULT_CARD_HEIGHT
-            });
+        // 应用可以自己声明高度（`dashboard.json` 的 height），没声明就用默认的一整屏
+        let fallback = if is_app {
+            APP_PANEL_HEIGHT
+        } else {
+            zex_extension::catalog::DEFAULT_CARD_HEIGHT
+        };
+        let height = decl.as_ref().and_then(|d| d.height).unwrap_or(fallback);
         // 没有声明（老卡片）时照旧显示标题栏
         let show_header = decl.as_ref().map(|d| d.header).unwrap_or(true);
 
@@ -6960,6 +6958,9 @@ impl ChatView {
             .border_1()
             .border_color(rgb(palette().border_soft))
             .bg(rgb(palette().bg_tool))
+            // 焦点在脚本应用内部，外层拿不到 focus 状态；用悬停描边
+            // 告诉用户"这块可以点进去操作"
+            .hover(|style| style.border_color(rgb(palette().text_muted)))
             .overflow_hidden();
 
         // 纯内容卡片：标题栏整个不画，body 直接贴着外框
@@ -6974,13 +6975,22 @@ impl ChatView {
                     .child(title),
             );
         }
-        // 卡片按声明高度画（省地方）；应用用 `min_h` 撑开 ——
-        // 它的界面高度是脚本定的，硬裁只会切掉按钮
-        let area = div().w_full().child(body);
-        let area = if decl.is_none() {
-            area.min_h(px(height as f32))
+        // 卡片按声明高度画（省地方）；应用用 `min_h` 撑开并可以滚动 ——
+        // 它的界面高度是脚本定的，硬裁只会切掉按钮，长界面也还有得滚
+        let area: AnyElement = if is_app {
+            div()
+                .id(format!("dash-app-{ext_id}"))
+                .w_full()
+                .min_h(px(height as f32))
+                .overflow_y_scroll()
+                .child(body)
+                .into_any_element()
         } else {
-            area.h(px(height as f32))
+            div()
+                .w_full()
+                .h(px(height as f32))
+                .child(body)
+                .into_any_element()
         };
         card.child(area).into_any_element()
     }
