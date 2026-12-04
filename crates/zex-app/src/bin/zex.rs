@@ -3200,6 +3200,15 @@ impl ChatView {
 
     fn handle_event(&mut self, ev: CoreEvent, window: &mut Window, cx: &mut Context<Self>) {
         // 扩展自检请求：工具那边在等回音，必须由 UI 线程画一帧才答得出来
+        // 工作台布局被模型改过：以磁盘为准重读一次。
+        // 不直接信任内存里的那份 —— 工具写的是文件，两边会分叉
+        if matches!(&ev, CoreEvent::DashboardChanged) {
+            if let Some(cfg) = zex_app::read_file_config() {
+                self.config.dashboard = cfg.dashboard;
+            }
+            cx.notify();
+            return;
+        }
         if let CoreEvent::ExtensionCheck { id, app_id } = &ev {
             let (id, app_id) = (id.clone(), app_id.clone());
             self.run_extension_check(&id, &app_id, cx);
@@ -3218,6 +3227,7 @@ impl ChatView {
         match ev {
             // 上面已经提前处理并 return，这里只是让 match 穷尽
             CoreEvent::ExtensionCheck { .. } => {}
+            CoreEvent::DashboardChanged => {}
             CoreEvent::Transcribed { text, error } => {
                 self.transcribing = false;
                 match (text, error) {
@@ -6585,11 +6595,11 @@ impl ChatView {
             .iter()
             .filter(|t| t.status == TaskStatus::Failed)
             .collect();
+        // 先收全，截断交给卡片自己的 limit：不同布局对"几条"的要求不一样
         let finished: Vec<_> = self
             .tasks
             .iter()
             .filter(|t| matches!(t.status, TaskStatus::Completed | TaskStatus::Cancelled))
-            .take(8)
             .collect();
 
         let mut col = div().flex().flex_col().gap_6().px_10().py_8().w_full();
@@ -6631,54 +6641,69 @@ impl ChatView {
                 ),
         );
 
-        // ─── 新任务输入 ───
-        // 放在最上方：打开工作台的第一件事通常是派活，
-        // 而不是先翻旧任务。
-        col = col.child(self.render_composer(window, cx));
+        // ─── 按布局渲染 ───
+        //
+        // 顺序、显隐、条数全来自 `config.dashboard`，不再是写死的一串。
+        // 空的条件（比如没有失败任务就不出那一块）仍然保留 —— 布局只决定
+        // "要不要显示这一类卡片"，"这一类有没有内容"是数据的事。
+        let layout = self.config.dashboard.normalized();
+        let all_empty = running.is_empty() && failed.is_empty() && finished.is_empty();
 
-        // ─── 需要处理（失败） ───
-        if !failed.is_empty() {
-            col = col.child(self.render_task_section("需要处理", failed.clone(), cx));
-        }
-
-        // ─── 运行中 ───
-        if !running.is_empty() {
-            col = col.child(self.render_task_section("正在执行", running.clone(), cx));
-        }
-
-        // ─── 最近完成 ───
-        if !finished.is_empty() {
-            col = col.child(self.render_task_section("最近完成", finished.clone(), cx));
-        }
-
-        // ─── 空状态引导 ───
-        if running.is_empty() && failed.is_empty() && finished.is_empty() {
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_5()
-                    .rounded_lg()
-                    .bg(rgb(palette().bg_tool))
-                    .border_1()
-                    .border_color(rgb(palette().border_soft))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(palette().text_muted))
-                            .child("你可以让它读文件、跑命令、查资料。比如："),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(palette().text))
-                            .child("「分析一下这个项目的依赖」「把 /tmp 里的日志整理成要点」"),
-                    ),
-            );
+        for slot in layout.visible() {
+            match slot.id.as_str() {
+                "composer" => {
+                    // 打开工作台的第一件事通常是派活，而不是先翻旧任务
+                    col = col.child(self.render_composer(window, cx));
+                }
+                "failed" if !failed.is_empty() => {
+                    col = col.child(self.render_task_section("需要处理", failed.clone(), cx));
+                }
+                "running" if !running.is_empty() => {
+                    col = col.child(self.render_task_section("正在执行", running.clone(), cx));
+                }
+                "done" if !finished.is_empty() => {
+                    // 默认 8 条：再多就把工作台撑得全是历史记录
+                    let n = slot.limit.unwrap_or(8);
+                    let shown: Vec<_> = finished.iter().take(n).copied().collect();
+                    col = col.child(self.render_task_section("最近完成", shown, cx));
+                }
+                "tips" if all_empty => {
+                    col = col.child(self.render_empty_tips());
+                }
+                _ => {}
+            }
         }
 
         col.into_any_element()
+    }
+
+    /// 空工作台的引导块。
+    ///
+    /// 只有一条任务都没有时才出现：有任务时它就是废话，
+    /// 还会把真正要看的东西往下挤。
+    fn render_empty_tips(&self) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded_lg()
+            .bg(rgb(palette().bg_tool))
+            .border_1()
+            .border_color(rgb(palette().border_soft))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette().text_muted))
+                    .child("你可以让它读文件、跑命令、查资料。比如："),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette().text))
+                    .child("「分析一下这个项目的依赖」「把 /tmp 里的日志整理成要点」"),
+            )
+            .into_any_element()
     }
 
     /// 一组任务卡片。

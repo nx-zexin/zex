@@ -13,6 +13,7 @@
 
 pub mod config;
 pub mod ext_logs;
+pub mod dashboard_tools;
 pub mod ext_tools;
 pub mod profile_tools;
 /// 把脚本 API 的 `.d.ts` 生成到技能目录，模型写扩展前查的就是它。
@@ -779,6 +780,9 @@ pub fn spawn_core(
     tools.push(Arc::new(ext_tools::ExtensionInstall));
     tools.push(Arc::new(ext_tools::ExtensionUninstall));
     tools.push(Arc::new(profile_tools::UpdateUserProfile));
+    tools.push(Arc::new(dashboard_tools::UpdateDashboardLayout::new(
+        ev_tx.clone(),
+    )));
     registry.install(
         cfg.clone(),
         tools.clone(),

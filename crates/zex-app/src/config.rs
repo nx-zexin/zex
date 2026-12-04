@@ -56,13 +56,13 @@ pub struct ProviderEntry {
     pub params: BTreeMap<String, ModelParams>,
 }
 
-/// `config.json` 的结构。
 /// 工作台布局。
 ///
 /// `cards` 里的顺序就是屏幕上的顺序。空列表等于"用默认布局" ——
 /// 这样老配置（没有这个字段）和新装的环境行为一致。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DashboardLayout {
+    /// 卡片列表。顺序即屏幕顺序。
     #[serde(default)]
     pub cards: Vec<CardSlot>,
 }
@@ -111,6 +111,7 @@ impl DashboardLayout {
 pub struct CardSlot {
     /// 卡片 id。内置卡片是固定几个名字；扩展卡片是 `ext:<应用id>`。
     pub id: String,
+    /// 是否显示。默认显示：新加的卡片不该一上来就是隐藏状态。
     #[serde(default = "yes")]
     pub visible: bool,
     /// 列表类卡片最多显示几条。`None` 用卡片自己的默认值。
@@ -134,6 +135,7 @@ fn default_cards() -> Vec<CardSlot> {
         .collect()
 }
 
+/// `config.json` 的结构。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileConfig {
     /// 所有 provider。

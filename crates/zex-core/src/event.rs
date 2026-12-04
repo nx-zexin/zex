@@ -227,6 +227,12 @@ pub enum CoreEvent {
         /// 最新的会话列表（新建/清空/切换后侧栏要跟着变）。
         sessions: Vec<SessionSummary>,
     },
+
+    /// 工作台布局被改动了（模型通过 `update_dashboard_layout` 改的）。
+    ///
+    /// 不带内容：工具那边已经把新布局写进 `config.json`，UI 收到后
+    /// 重新读一次就行。传一份数据过来等于维护两个真相来源，迟早对不上。
+    DashboardChanged,
 }
 
 /// 一条待审批的请求。
