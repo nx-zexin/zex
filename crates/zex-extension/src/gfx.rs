@@ -194,10 +194,17 @@ impl ComponentMaterializer for CanvasMaterializer {
                 continue;
             };
             let size = num(op, "size").max(1.0);
+            // 对齐靠估算宽度挪左边界：canvas 的文字是叠加层，没有排版宽度可用
+            let estimate = text.chars().count() as f32 * size * 0.55;
+            let shift = match op.get("align").and_then(Value::as_str) {
+                Some("center") => estimate / 2.0,
+                Some("right") => estimate,
+                _ => 0.0,
+            };
             wrapper = wrapper.child(
                 div()
                     .absolute()
-                    .left(px(num(op, "x")))
+                    .left(px(num(op, "x") - shift))
                     .top(px(num(op, "y")))
                     .text_size(px(size))
                     .text_color(
@@ -227,6 +234,35 @@ fn paint(
                     window.paint_quad(quad(bounds, 0.0, fill, None, 0.0));
                 }
             }
+            "rect" if num(op, "rotate") != 0.0 => {
+                // 旋转过的矩形不是轴对齐的，画不成 quad，改成四条边的路径
+                let (x, y, w, h) = (num(op, "x"), num(op, "y"), num(op, "w"), num(op, "h"));
+                let corners = [
+                    (x, y),
+                    (x + w, y),
+                    (x + w, y + h),
+                    (x, y + h),
+                ];
+                let mut builder = if fill_color_of(op).is_some() {
+                    PathBuilder::fill()
+                } else {
+                    PathBuilder::stroke(px(num(op, "sw").max(1.0)))
+                };
+                for (index, (cx0, cy0)) in corners.iter().enumerate() {
+                    let target = spun_at(bounds, op, *cx0, *cy0);
+                    if index == 0 {
+                        builder.move_to(target);
+                    } else {
+                        builder.line_to(target);
+                    }
+                }
+                builder.close();
+                if let Ok(path) = builder.build() {
+                    if let Some(color) = stroke_of(op).or_else(|| fill_color_of(op)) {
+                        window.paint_path(path, color);
+                    }
+                }
+            }
             "rect" => {
                 let area = Bounds::new(
                     at(bounds, num(op, "x"), num(op, "y")),
@@ -246,8 +282,8 @@ fn paint(
             }
             "line" => {
                 let mut builder = PathBuilder::stroke(px(num(op, "sw").max(1.0)));
-                builder.move_to(at(bounds, num(op, "x1"), num(op, "y1")));
-                builder.line_to(at(bounds, num(op, "x2"), num(op, "y2")));
+                builder.move_to(spun_at(bounds, op, num(op, "x1"), num(op, "y1")));
+                builder.line_to(spun_at(bounds, op, num(op, "x2"), num(op, "y2")));
                 if let Ok(path) = builder.build() {
                     if let Some(color) = stroke_of(op) {
                         window.paint_path(path, color);
@@ -263,10 +299,32 @@ fn paint(
                     size(px(num(op, "w")), px(num(op, "h"))),
                 );
                 // 画不出图片不该打断整帧：其余的图照样画
-                let _ = window.paint_image(area, area, Corners::all(px(num(op, "r"))), data, 0, false);
+                // `clip` 缩小图片的可见区域（相对目标矩形），用来做局部取景
+                let visible = op
+                    .get("clip")
+                    .map(|clip| {
+                        Bounds::new(
+                            point(
+                                area.origin.x + px(num(clip, "x")),
+                                area.origin.y + px(num(clip, "y")),
+                            ),
+                            size(px(num(clip, "w")), px(num(clip, "h"))),
+                        )
+                    })
+                    .unwrap_or(area);
+                let _ = window.paint_image(
+                    area,
+                    visible,
+                    Corners::all(px(num(op, "r"))),
+                    data,
+                    0,
+                    false,
+                );
             }
             "circle" => {
-                let (cx0, cy0, radius) = (num(op, "cx"), num(op, "cy"), num(op, "r"));
+                let (mut cx0, mut cy0) = (num(op, "cx"), num(op, "cy"));
+                (cx0, cy0) = spin(op, cx0, cy0);
+                let radius = num(op, "r");
                 if radius <= 0.0 {
                     continue;
                 }
@@ -309,7 +367,9 @@ fn paint(
             }
             "arc" => {
                 // 角度用度，0 度指向右，顺时针为正；用折线近似，段数固定
-                let (cx0, cy0, radius) = (num(op, "cx"), num(op, "cy"), num(op, "r"));
+                let (mut cx0, mut cy0) = (num(op, "cx"), num(op, "cy"));
+                (cx0, cy0) = spin(op, cx0, cy0);
+                let radius = num(op, "r");
                 let (from, to) = (num(op, "from"), num(op, "to"));
                 let Some(color) = stroke_of(op) else { continue };
                 let steps = 48;
@@ -339,7 +399,7 @@ fn paint(
                 } else {
                     PathBuilder::stroke(px(num(op, "sw").max(1.0)))
                 };
-                trace_path(&mut builder, d, bounds);
+                trace_path(&mut builder, d, bounds, op);
                 if let Ok(path) = builder.build() {
                     if let Some(filled) = stroke.or(filled) {
                         window.paint_path(path, filled);
@@ -374,6 +434,27 @@ fn at(bounds: Bounds<Pixels>, x: f32, y: f32) -> Point<Pixels> {
     point(bounds.origin.x + px(x), bounds.origin.y + px(y))
 }
 
+/// 按图元自己的 `rotate`（度，绕 `ox`/`oy`）变换一个点。
+///
+/// 直接在坐标上做，而不是用 PathBuilder 的矩阵：一个图元一个角度，
+/// 矩阵还要考虑叠加顺序，算起来反而更绕。
+fn spin(op: &Value, x: f32, y: f32) -> (f32, f32) {
+    let degrees = num(op, "rotate");
+    if degrees == 0.0 {
+        return (x, y);
+    }
+    let (ox, oy) = (num(op, "ox"), num(op, "oy"));
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (dx, dy) = (x - ox, y - oy);
+    (ox + dx * cos - dy * sin, oy + dx * sin + dy * cos)
+}
+
+/// 变换后落到窗口坐标。
+fn spun_at(bounds: Bounds<Pixels>, op: &Value, x: f32, y: f32) -> Point<Pixels> {
+    let (x, y) = spin(op, x, y);
+    at(bounds, x, y)
+}
+
 fn num(op: &Value, key: &str) -> f32 {
     op.get(key).and_then(Value::as_f64).unwrap_or(0.0) as f32
 }
@@ -388,8 +469,21 @@ fn background_of(op: &Value) -> Option<Background> {
     match op.get("fill") {
         Some(Value::String(text)) => parse_hex(text).map(Background::from),
         Some(Value::Object(spec)) => {
-            let from = spec.get("from").and_then(Value::as_str).and_then(parse_hex)?;
-            let to = spec.get("to").and_then(Value::as_str).and_then(parse_hex)?;
+            // 两种写法：`from`/`to` 两色，或 `stops: [[color, pos], ...]`。
+            // gpui 的线性渐变只有两个色标，多出的中间色取首尾代替。
+            let (from, to) = match (spec.get("from"), spec.get("to"), spec.get("stops")) {
+                (Some(from), Some(to), _) => (
+                    from.as_str().and_then(parse_hex)?,
+                    to.as_str().and_then(parse_hex)?,
+                ),
+                (_, _, Some(stops)) => {
+                    let list = stops.as_array()?;
+                    let first = list.first()?.as_array()?.first()?.as_str().and_then(parse_hex)?;
+                    let last = list.last()?.as_array()?.first()?.as_str().and_then(parse_hex)?;
+                    (first, last)
+                }
+                _ => return None,
+            };
             let angle = spec.get("angle").and_then(Value::as_f64).unwrap_or(90.0) as f32;
             Some(linear_gradient(
                 angle,
@@ -419,7 +513,7 @@ fn parse_hex(text: &str) -> Option<Hsla> {
 /// 简化版 SVG 路径：支持 M / L / Q / C / Z，绝对坐标。
 ///
 /// 不做相对命令和弧线：卡片里的图形用不到，写了也测不过来。
-fn trace_path(builder: &mut PathBuilder, d: &str, bounds: Bounds<Pixels>) {
+fn trace_path(builder: &mut PathBuilder, d: &str, bounds: Bounds<Pixels>, op: &Value) {
     let mut command = ' ';
     let mut values: Vec<f32> = Vec::new();
     let mut chars = d.chars().peekable();
@@ -429,18 +523,21 @@ fn trace_path(builder: &mut PathBuilder, d: &str, bounds: Bounds<Pixels>) {
         match command {
             'M' => {
                 if let (Some(x), Some(y)) = (it.next(), it.next()) {
-                    builder.move_to(at(bounds, x, y));
+                    builder.move_to(spun_at(bounds, op, x, y));
                 }
             }
             'L' => {
                 if let (Some(x), Some(y)) = (it.next(), it.next()) {
-                    builder.line_to(at(bounds, x, y));
+                    builder.line_to(spun_at(bounds, op, x, y));
                 }
             }
             'Q' => {
                 if let (Some(cx), Some(cy), Some(x), Some(y)) = (it.next(), it.next(), it.next(), it.next())
                 {
-                    builder.curve_to(at(bounds, x, y), at(bounds, cx, cy));
+                    builder.curve_to(
+                        spun_at(bounds, op, x, y),
+                        spun_at(bounds, op, cx, cy),
+                    );
                 }
             }
             'C' => {
@@ -453,9 +550,9 @@ fn trace_path(builder: &mut PathBuilder, d: &str, bounds: Bounds<Pixels>) {
                     it.next(),
                 ) {
                     builder.cubic_bezier_to(
-                        at(bounds, x, y),
-                        at(bounds, c1x, c1y),
-                        at(bounds, c2x, c2y),
+                        spun_at(bounds, op, x, y),
+                        spun_at(bounds, op, c1x, c1y),
+                        spun_at(bounds, op, c2x, c2y),
                     );
                 }
             }
