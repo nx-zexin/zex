@@ -58,6 +58,16 @@ pub struct CardDecl {
     /// 卡片高度（逻辑像素）。省略用 [`DEFAULT_CARD_HEIGHT`]。
     #[serde(default)]
     pub height: Option<u32>,
+    /// 是否显示标题栏。`false` = 纯内容卡片，内容直接占满。
+    ///
+    /// 默认 true 而不是 bool 的自然默认：加这个开关不该让所有
+    /// 已装卡片的标题栏悄悄消失。
+    #[serde(default = "header_default")]
+    pub header: bool,
+}
+
+fn header_default() -> bool {
+    true
 }
 
 /// 卡片没有声明高度时用这个。
@@ -508,6 +518,28 @@ mod tests {
         let card = list[0].card.as_ref().expect("空对象也算声明");
         assert_eq!(card.title, "时钟", "应退回扩展名");
         assert_eq!(card.height, None);
+    }
+
+    /// 标题栏默认显示：老卡片（没有这个字段）外观不能变。
+    ///
+    /// 反过来若默认 false，所有已装卡片会在升级后突然"没头了"。
+    #[test]
+    fn header_defaults_to_visible() {
+        let root = temp_root("cdhdr1");
+        write_ext(&root, "h1", r#"{"id":"h1","name":"甲"}"#, "export default{}");
+        std::fs::write(root.join("h1").join(CARD), r#"{"title":"甲"}"#).unwrap();
+        let list = scan(&root);
+        assert!(list[0].card.as_ref().unwrap().header, "缺省应显示标题栏");
+    }
+
+    /// 显式关掉标题栏：纯内容卡片。
+    #[test]
+    fn header_can_be_hidden() {
+        let root = temp_root("cdhdr2");
+        write_ext(&root, "h2", r#"{"id":"h2","name":"乙"}"#, "export default{}");
+        std::fs::write(root.join("h2").join(CARD), r#"{"title":"乙","header":false}"#).unwrap();
+        let list = scan(&root);
+        assert!(!list[0].card.as_ref().unwrap().header, "应隐藏标题栏");
     }
 
     /// 写坏的 dashboard.json 不能让整个扩展装不上 —— 卡片是附加能力。

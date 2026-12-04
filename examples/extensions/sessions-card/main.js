@@ -12,7 +12,8 @@ export default class SessionsCard extends View {
       .size_full()
       .gap(4)
       .p(14)
-      .bg(c.background);
+      .bg(c.background)
+      .child(div().text_xs().text_color(c.muted_foreground).child("最近会话"));
 
     if (!sessions.length) {
       view = view.child(div().text_xs().text_color(c.muted_foreground).child("暂无"));

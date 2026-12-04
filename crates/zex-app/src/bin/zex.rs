@@ -6865,6 +6865,8 @@ impl ChatView {
             .as_ref()
             .and_then(|d| d.height)
             .unwrap_or(zex_extension::catalog::DEFAULT_CARD_HEIGHT);
+        // 没有声明（老卡片）时照旧显示标题栏
+        let show_header = decl.as_ref().map(|d| d.header).unwrap_or(true);
 
         // 内容：视图 → 错误占位 → 未挂载占位
         let body: AnyElement = if let Some(err) = self.dashboard_card_errors.get(ext_id) {
@@ -6906,7 +6908,7 @@ impl ChatView {
                 .into_any_element()
         };
 
-        div()
+        let mut card = div()
             .w_full()
             .flex()
             .flex_col()
@@ -6914,8 +6916,11 @@ impl ChatView {
             .border_1()
             .border_color(rgb(palette().border_soft))
             .bg(rgb(palette().bg_tool))
-            .overflow_hidden()
-            .child(
+            .overflow_hidden();
+
+        // 纯内容卡片：标题栏整个不画，body 直接贴着外框
+        if show_header {
+            card = card.child(
                 div()
                     .px_3()
                     .py_2()
@@ -6923,8 +6928,9 @@ impl ChatView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette().text_muted))
                     .child(title),
-            )
-            .child(div().h(px(height as f32)).w_full().child(body))
+            );
+        }
+        card.child(div().h(px(height as f32)).w_full().child(body))
             .into_any_element()
     }
 

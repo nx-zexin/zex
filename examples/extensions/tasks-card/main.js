@@ -16,6 +16,7 @@ export default class TasksCard extends View {
       .gap(6)
       .p(14)
       .bg(c.background)
+      .child(div().text_xs().text_color(c.muted_foreground).child("任务"))
       .child(div().text_lg().text_color(c.foreground).child(String(tasks.length)))
       .child(
         div()
