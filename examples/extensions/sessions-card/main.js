@@ -1,5 +1,5 @@
-// 最近会话：色点 + 标题 + 相对时间。
-import { View, div } from "gpui-kit";
+// 最近会话：彩色圆点 + 标题 + 相对时间。
+import { View, div, Background } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { hostSessions } from "zex.sessions-card";
 
@@ -19,23 +19,31 @@ export default class SessionsCard extends View {
   render(cx) {
     const c = cx.theme().colors;
     const sessions = hostSessions() || [];
+    const dots = ["#8E7CFF", "#4ECDC4", "#FFB86C"];
 
     let view = v_flex()
       .size_full()
       .p(16)
       .gap(10)
-      .child(div().text_xs().text_color(c.muted_foreground).child("最近会话"));
+      .bg(Background.linear_gradient(180, "#FFFFFF16", "#FFFFFF00"))
+      .child(
+        h_flex()
+          .items_center()
+          .gap(6)
+          .child(div().w(5).h(5).rounded_full().bg("#FFB86C"))
+          .child(div().text_xs().text_color(c.muted_foreground).child("最近会话")),
+      );
 
     if (!sessions.length) {
       view = view.child(div().text_xs().text_color(c.muted_foreground).child("暂无"));
       return view;
     }
-    sessions.slice(0, 3).forEach((s) => {
+    sessions.slice(0, 3).forEach((s, i) => {
       view = view.child(
         h_flex()
           .items_center()
           .gap(8)
-          .child(div().w(6).h(6).rounded_full().bg(c.primary))
+          .child(div().w(6).h(6).rounded_full().bg(dots[i % dots.length]))
           .child(
             div()
               .text_xs()
