@@ -1056,12 +1056,18 @@ struct ChatView {
     /// 用状态字段而不是 `group_hover`：那个是组件库的样式机制，实测改宽度
     /// 不生效（改 `visible` 却可以），只能自己记状态重绘。
     hovered_mark: Option<usize>,
-    /// 导航条滑动窗口的起始位置（第几条用户输入）。
+    /// 导航条滑动窗口的手动起始位置（第几条用户输入）。
     ///
-    /// `None` = 跟随阅读位置。用户点过上下按钮之后变成 `Some`，窗口就钉在
-    /// 那里不动 —— 他要翻的是"别处"，不该被滚动位置拽回去。等他读到窗口
-    /// 覆盖范围之外，会自动回到跟随（判断在渲染时做，不改状态）。
-    rail_manual_start: Option<usize>,
+    /// `None` = 跟随阅读位置。用户点按钮或用滚轮挪过之后变成 `Some`，
+    /// 窗口钉在那里 —— 他要看的是"别处"，不该被滚动位置拽回去。
+    /// 等他滚动消息流（阅读位置变了），下一帧渲染时自动清回 `None`。
+    rail_manual_start: std::cell::Cell<Option<usize>>,
+    /// 上一帧的阅读位置。用来判断"是不是用户滚了消息流"：
+    /// 变了就说明刚才那次窗口移动该作废了。
+    rail_last_vis: std::cell::Cell<Option<usize>>,
+    /// 当前这一帧实际用的窗口起点。滚轮事件要基于它增减 ——
+    /// 事件回调里拿不到渲染时的局部变量。
+    rail_current_start: std::cell::Cell<usize>,
     /// 哪些卡片被**收起**了（默认展开的那些：工具组本身）。
     ///
     /// 只到组这一层：组内的每一步仍然默认折叠，点开才看命令与输出。
@@ -1639,7 +1645,9 @@ impl ChatView {
             expanded_tools: std::collections::HashSet::new(),
             collapsed_tools: std::collections::HashSet::new(),
             hovered_mark: None,
-            rail_manual_start: None,
+            rail_manual_start: std::cell::Cell::new(None),
+            rail_last_vis: std::cell::Cell::new(None),
+            rail_current_start: std::cell::Cell::new(0),
             automations: Vec::new(),
             automation_draft: None,
             automation_selected: None,
@@ -13582,7 +13590,24 @@ impl ChatView {
             // 和中间那截刻度隔着一大片空白，看着像两个不相干的东西
             .justify_center()
             .gap_1()
-            .overflow_hidden();
+            .overflow_hidden()
+            // 滚轮微调窗口：在刻度上转一下比点按钮细。要拦住冒泡，
+            // 否则同一次滚动会同时翻导航条和滚消息流
+            .on_scroll(cx.listener(|this, ev: &gpui_kit::ScrollEvent, _w, cx| {
+                let dy = match ev.delta {
+                    gpui_kit::ScrollDelta::Pixels(p) => f32::from(p.y),
+                    gpui_kit::ScrollDelta::Lines(p) => p.y * 40.0,
+                };
+                let steps = rail_scroll_steps(dy);
+                if steps == 0 {
+                    return;
+                }
+                let cur = this.rail_current_start.get() as i64;
+                let target = (cur + steps as i64).max(0) as usize;
+                this.rail_manual_start.set(Some(target));
+                cx.stop_propagation();
+                cx.notify();
+            }));
 
         let n = marks.len();
         if n < 2 {
@@ -13606,7 +13631,21 @@ impl ChatView {
         // 用户翻过页、而且当前阅读点仍在他的窗口里，就听他的；
         // 一旦读到窗口外面，说明他换地方了，窗口跟过去。
         // 这样"翻回去看几眼"和"继续跟着读"不会互相打架。
-        let start = rail_window_start(n, w, vis_pos, following, self.rail_manual_start);
+        // 阅读位置变了 = 用户滚了消息流，之前手动挪的窗口该作废了。
+        // 用 Cell 存是因为 render 拿的是 &self，而这属于渲染期的一次性判定
+        let vis_changed = self.rail_last_vis.replace(Some(vis_pos)) != Some(vis_pos);
+        if vis_changed {
+            self.rail_manual_start.set(None);
+        }
+        // 夹回合法范围：滚到底之后继续滚会让值一直涨，
+        // 往回滚要减很多次才见效
+        if let Some(m) = self.rail_manual_start.get() {
+            if m > n.saturating_sub(w) {
+                self.rail_manual_start.set(Some(n.saturating_sub(w)));
+            }
+        }
+        let start = rail_window_start(n, w, vis_pos, following, self.rail_manual_start.get());
+        self.rail_current_start.set(start);
 
         if start > 0 {
             rail = rail.child(self.render_rail_step(true, start, n, w, cx));
@@ -13805,7 +13844,7 @@ impl ChatView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
-                    this.rail_manual_start = Some(target);
+                    this.rail_manual_start.set(Some(target));
                     cx.notify();
                 }),
             )
@@ -14342,10 +14381,29 @@ fn rail_window_start(
     }
     let max = n.saturating_sub(w);
     match manual {
-        // 手动位置还盖着当前阅读点：说明用户就在这一带看
-        Some(m) if vis_pos >= m && vis_pos < m + w => m.min(max),
-        _ if following => max,
-        _ => vis_pos.saturating_sub(w / 2).min(max),
+        // 手动位置（按钮/滚轮挪过的）优先。
+        // 什么时候该作废由调用方判断 —— 它知道阅读位置有没有被人动过，
+        // 这里拿不到那个信息
+        Some(m) => m.min(max),
+        None if following => max,
+        None => vis_pos.saturating_sub(w / 2).min(max),
+    }
+}
+
+/// 把一次滚轮的纵向位移换算成"翻几条刻度"。
+///
+/// 返回正数表示往下翻（看更新的消息），负数往上，0 表示这次事件太小、
+/// 忽略掉 —— 高精度触控板会发出大量 1~2px 的碎事件，每个都翻一条会飞。
+fn rail_scroll_steps(delta_y: f32) -> i32 {
+    if !delta_y.is_finite() || delta_y.abs() < 8.0 {
+        return 0;
+    }
+    // 40px 一条：比按钮的 10 条细，适合微调
+    let step = (delta_y.abs() / 40.0).ceil() as i32;
+    if delta_y > 0.0 {
+        step
+    } else {
+        -step
     }
 }
 
@@ -14379,12 +14437,30 @@ mod rail_window_tests {
         assert_eq!(rail_window_start(94, 30, 35, false, Some(30)), 30);
     }
 
-    /// 用户读到手动窗口之外了 → 放弃手动位置，跟过去。
+    /// 手动位置一旦给了就优先，哪怕阅读点已经不在窗口里。
     ///
-    /// 少了这条，用户滚回顶部后导航条还钉在中间，等于坏了。
+    /// "什么时候作废"由调用方判断（阅读位置有没有变），不在这里猜 ——
+    /// 这个函数只看得见当前帧，分不清"用户滚了消息流"和"滚轮刚挪过窗口"。
     #[test]
-    fn manual_position_yields_after_reading_away() {
-        assert_eq!(rail_window_start(94, 30, 5, false, Some(30)), 0);
+    fn manual_position_always_wins() {
+        assert_eq!(rail_window_start(94, 30, 5, false, Some(30)), 30);
+        assert_eq!(rail_window_start(94, 30, 93, true, Some(0)), 0);
+    }
+
+    /// 滚轮位移换算：太小的忽略，40px 一条。
+    #[test]
+    fn scroll_steps_are_pixel_based() {
+        // 触控板碎事件：1~7px 一律忽略，否则会飞
+        for tiny in [0.0, 1.0, 3.5, 7.9, -1.0] {
+            assert_eq!(super::rail_scroll_steps(tiny), 0, "{tiny}px 应忽略");
+        }
+        assert_eq!(super::rail_scroll_steps(8.0), 1);
+        assert_eq!(super::rail_scroll_steps(40.0), 1);
+        assert_eq!(super::rail_scroll_steps(41.0), 2);
+        assert_eq!(super::rail_scroll_steps(-40.0), -1);
+        assert_eq!(super::rail_scroll_steps(-90.0), -3);
+        assert_eq!(super::rail_scroll_steps(f32::NAN), 0);
+        assert_eq!(super::rail_scroll_steps(f32::INFINITY), 0);
     }
 
     /// 手动位置超过最大起点（比如屏幕变高、一屏能放更多条）时夹回合法范围。
