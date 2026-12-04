@@ -6775,7 +6775,22 @@ impl ChatView {
         }
 
         col = col.child(grid);
-        col.into_any_element()
+
+        // 工作台会越堆越长（任务卡片 + 一堆扩展卡片），必须能滚。
+        //
+        // `min_h(0)` 不能省：flex 子项默认 `min-height: auto`，
+        // 内容会把容器撑高而不是内部滚动 —— 表现就是"页面底部被切掉、
+        // 滚不动"，正是没有它的症状。
+        div()
+            .id("dashboard-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .child(col)
+            .into_any_element()
     }
 
     /// 让工作台上的扩展卡片视图与布局一致。
