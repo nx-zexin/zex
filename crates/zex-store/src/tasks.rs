@@ -27,6 +27,19 @@ pub enum TaskStatus {
 }
 
 impl TaskStatus {
+    /// 全部状态，给"不过滤"的调用方用。
+    pub fn all_statuses() -> &'static [TaskStatus] {
+        &[
+            TaskStatus::Queued,
+            TaskStatus::Running,
+            TaskStatus::Completed,
+            TaskStatus::Failed,
+            TaskStatus::Cancelled,
+        ]
+    }
+}
+
+impl TaskStatus {
     /// 转成数据库里存的字符串。
     pub fn as_str(&self) -> &'static str {
         match self {

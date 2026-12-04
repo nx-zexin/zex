@@ -22,6 +22,25 @@ pub struct StoredMessage {
 }
 
 impl Store {
+    /// 自 `since`（unix 秒）起的用量：消息条数与 token 合计。
+    ///
+    /// 给工作台卡片用的粗统计。不做按模型/会话的分组 —— 那需要 JOIN
+    /// 会话表，而卡片上通常只显示一个总数。
+    pub fn usage_since(&self, since: i64) -> Result<(u64, u64)> {
+        self.with_conn(|c| {
+            c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(tokens), 0) FROM messages WHERE created_at >= ?1",
+                rusqlite::params![since],
+                |r| {
+                    let n: i64 = r.get(0)?;
+                    let t: i64 = r.get(1)?;
+                    Ok((n.max(0) as u64, t.max(0) as u64))
+                },
+            )
+            .map_err(|e| Error::Store(format!("统计用量失败: {e}")))
+        })
+    }
+
     /// 追加一条消息。
     pub fn append_message(
         &self,

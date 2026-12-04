@@ -39,6 +39,7 @@ pub mod clip_watch;
 
 #[cfg(feature = "ui")]
 pub mod host;
+pub use host::HostDataFn;
 
 pub use bridge::{AgentBridge, Reply};
 pub use catalog::{Extension, extensions_dir, scan, scan_default};

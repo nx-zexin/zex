@@ -3780,6 +3780,67 @@ fn clip_grants_of(
 ///
 /// 单开一个函数是因为之前踩过：三处 `set_grants` 各写一遍，加第二张表时
 /// 漏一处就是"点了允许却还是读不到"。授权只有"全都传过去"这一种正确姿势。
+/// 给扩展卡片用的宿主数据源。
+///
+/// 只读、结构化、不含消息正文：标题和统计足够做卡片，而正文里可能
+/// 有用户粘贴的密钥。真正的出口是网络能力，那道闸另有授权。
+fn host_data_provider(store: std::sync::Arc<zex_store::Store>) -> zex_extension::HostDataFn {
+    std::sync::Arc::new(move |key: &str| match key {
+        "tasks" => {
+            let list = store
+                .list_tasks_by_status(zex_store::tasks::TaskStatus::all_statuses(), 50)
+                .ok()?;
+            Some(serde_json::json!(
+                list.iter()
+                    .map(|t| {
+                        // 标题为空时退回 prompt 开头：卡片上总得显示点什么
+                        let title = if t.title.trim().is_empty() {
+                            let p: String = t.prompt.chars().take(40).collect();
+                            p
+                        } else {
+                            t.title.clone()
+                        };
+                        serde_json::json!({
+                            "id": t.id,
+                            "title": title,
+                            "status": format!("{:?}", t.status),
+                            "createdAt": t.created_at,
+                            "endedAt": t.ended_at,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "sessions" => {
+            let list = store.list_visible_sessions(30).ok()?;
+            Some(serde_json::json!(
+                list.iter()
+                    .map(|s| serde_json::json!({
+                        "id": s.id.as_str(),
+                        "title": s.title,
+                        "updatedAt": s.updated_at,
+                    }))
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "usage" => {
+            // 今天零点（本地时区）：按用户感知的"今天"算，不是 UTC
+            let start = chrono::Local::now()
+                .date_naive()
+                .and_hms_opt(0, 0, 0)
+                .and_then(|dt| dt.and_local_timezone(chrono::Local).single())
+                .map(|dt| dt.timestamp())
+                .unwrap_or(0);
+            let (messages, tokens) = store.usage_since(start).ok()?;
+            Some(serde_json::json!({
+                "messages": messages,
+                "tokens": tokens,
+            }))
+        }
+        _ => None,
+    })
+}
+
 fn sync_grants(host: &zex_extension::ExtensionHost, config: &zex_app::config::FileConfig) {
     host.set_grants(grants_of(config));
     host.set_clipboard_grants(clip_grants_of(config));
@@ -6723,6 +6784,8 @@ impl ChatView {
             let bridge = zex_extension::AgentBridge::new(self.cmd_tx.clone());
             match zex_extension::ExtensionHost::new(cx, bridge) {
                 Ok(h) => {
+                    // 接上 zex 自有数据：卡片要显示任务进度、用量这类内容
+                    let h = h.with_data(host_data_provider(self.store.clone()));
                     sync_grants(&h, &self.config);
                     self.ext_host = Some(std::rc::Rc::new(h));
                 }
@@ -7866,6 +7929,8 @@ impl ChatView {
             let bridge = zex_extension::AgentBridge::new(self.cmd_tx.clone());
             match zex_extension::ExtensionHost::new(cx, bridge) {
                 Ok(h) => {
+                    // 接上 zex 自有数据：卡片要显示任务进度、用量这类内容
+                    let h = h.with_data(host_data_provider(self.store.clone()));
                     // 授权表随宿主一起交过去：网络闸门认的就是它
                     sync_grants(&h, &self.config);
                     self.ext_host = Some(std::rc::Rc::new(h));
@@ -8023,6 +8088,8 @@ impl ChatView {
             let bridge = zex_extension::AgentBridge::new(self.cmd_tx.clone());
             match zex_extension::ExtensionHost::new(cx, bridge) {
                 Ok(h) => {
+                    // 接上 zex 自有数据：卡片要显示任务进度、用量这类内容
+                    let h = h.with_data(host_data_provider(self.store.clone()));
                     // 授权表随宿主一起交过去：网络闸门认的就是它
                     sync_grants(&h, &self.config);
                     self.ext_host = Some(std::rc::Rc::new(h));

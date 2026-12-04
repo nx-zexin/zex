@@ -49,9 +49,17 @@ use crate::bridge::AgentBridge;
 use crate::catalog::Extension;
 use crate::store_db::{self, JsValue};
 
+/// 宿主数据提供者：按键返回一块 JSON。
+///
+/// 用回调而不是直接持有 `Store`：扩展 crate 不该为了展示几个数字
+/// 就依赖整个存储层。键目前是 `tasks` / `sessions` / `usage`。
+pub type HostDataFn = Arc<dyn Fn(&str) -> Option<serde_json::Value> + Send + Sync>;
+
 /// 扩展宿主：一个 VM 加一套宿主模块。
 pub struct ExtensionHost {
     runtime: Rc<ShellRuntime>,
+    /// 给脚本读的 zex 自有数据（任务、会话、用量）。`None` = 宿主没接。
+    data: Option<HostDataFn>,
     bridge: AgentBridge,
     /// 会话 id → 最后一次回复。
     ///
@@ -134,6 +142,7 @@ impl ExtensionHost {
 
         Ok(Self {
             runtime,
+            data: None,
             bridge,
             replies: Arc::new(Mutex::new(HashMap::new())),
             dbs: Arc::new(Mutex::new(HashMap::new())),
@@ -141,6 +150,15 @@ impl ExtensionHost {
             grants: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             clip_grants: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         })
+    }
+
+    /// 接上宿主数据源。
+    ///
+    /// 不放进 `new` 的参数里：绝大多数调用点（比如纯校验路径）不需要
+    /// 它，硬加一个参数会让每个调用点都要想"我该传什么"。
+    pub fn with_data(mut self, data: HostDataFn) -> Self {
+        self.data = Some(data);
+        self
     }
 
     /// 这个应用这次挂载时的能力集：存储照旧，网络按「清单 ∩ 授权」。
@@ -356,6 +374,7 @@ impl ExtensionHost {
             self.nets.clone(),
             self.grants.clone(),
             self.clip_grants.clone(),
+            self.data.clone(),
         );
         module
             .validate()
@@ -424,6 +443,22 @@ export function ask(prompt: string): Promise<string>;\n\
 export function session(): string;\n\
 /** 本扩展的显示名。 */\n\
 export function name(): string;\n\
+/** 最近的任务（最多 50 条）。只读。 */\n\
+export function hostTasks(): Array<{\n\
+id: string;\n\
+title: string;\n\
+status: \"Queued\" | \"Running\" | \"Completed\" | \"Failed\" | \"Cancelled\";\n\
+createdAt: number;\n\
+endedAt: number | null;\n\
+}>;\n\
+/** 最近的可见会话（最多 30 条）。只读。 */\n\
+export function hostSessions(): Array<{\n\
+id: string;\n\
+title: string;\n\
+updatedAt: number;\n\
+}>;\n\
+/** 今天的用量统计。只读。没有数据源时返回 null。 */\n\
+export function hostUsage(): { messages: number; tokens: number } | null;\n\
 /** 最近一次 ask() 的回复（可同步读）。 */\n\
 export function reply(): string;\n\
 /** 是否有 ask() 还在等回包。 */\n\
@@ -520,6 +555,7 @@ export function clipboardWatching(): boolean;\n\
 /// 边界是**纯数据**：进出都只有 null/布尔/数字/字符串/数组/对象，
 /// 不传任何脚本句柄，也不传 `Entity`。这不是洁癖 —— 句柄一旦被宿主留住，
 /// 就可能在下一次脚本调用时还活着，而它所属的调用栈早就没了。
+#[allow(clippy::too_many_arguments)]
 fn zex_module(
     ext: &Extension,
     bridge: AgentBridge,
@@ -528,6 +564,7 @@ fn zex_module(
     nets: NetRegistry,
     grants: Arc<Mutex<std::collections::BTreeMap<String, Vec<String>>>>,
     clip_grants: Arc<Mutex<std::collections::BTreeMap<String, bool>>>,
+    data: Option<HostDataFn>,
 ) -> HostModule {
     // 这个应用的网络世界。**建的时候白名单是空的**：真正生效的那份在
     // 每次取 hub 时按「清单申请 ∩ 用户授权」现算（见 `net_hub`）——
@@ -650,6 +687,22 @@ fn zex_module(
         .function("name", {
             let t = ext.name.clone();
             move |_| Ok(HostValue::from(t.clone()))
+        })
+        // ── 宿主数据（只读）──
+        //
+        // 返回 zex 自己的数据，让卡片能显示"今天跑了多少任务"这类内容。
+        // 没有数据源时返回空，而不是报错：卡片按空态渲染比整块挂掉好。
+        .function("hostTasks", {
+            let d = data.clone();
+            move |_| Ok(json_to_host(&d.as_ref().and_then(|f| f("tasks")).unwrap_or(serde_json::Value::Array(Vec::new()))))
+        })
+        .function("hostSessions", {
+            let d = data.clone();
+            move |_| Ok(json_to_host(&d.as_ref().and_then(|f| f("sessions")).unwrap_or(serde_json::Value::Array(Vec::new()))))
+        })
+        .function("hostUsage", {
+            let d = data.clone();
+            move |_| Ok(json_to_host(&d.as_ref().and_then(|f| f("usage")).unwrap_or(serde_json::Value::Null)))
         })
         .function("reply", move |_| {
             let text = match reply_map.lock() {
@@ -1106,6 +1159,23 @@ fn to_json(v: &HostValue) -> serde_json::Value {
                 .map(|(k, v)| (k.clone(), to_json(v)))
                 .collect(),
         ),
+    }
+}
+
+/// `serde_json::Value` → `HostValue`。
+///
+/// 宿主数据是在 Rust 侧组装的（查询结果是 JSON 形状），
+/// 而宿主模块只认 `HostValue`，中间需要这一层。
+fn json_to_host(v: &serde_json::Value) -> HostValue {
+    match v {
+        serde_json::Value::Null => HostValue::Null,
+        serde_json::Value::Bool(b) => HostValue::Bool(*b),
+        serde_json::Value::Number(n) => HostValue::Number(n.as_f64().unwrap_or(0.0)),
+        serde_json::Value::String(s) => HostValue::Str(s.clone()),
+        serde_json::Value::Array(a) => HostValue::Array(a.iter().map(json_to_host).collect()),
+        serde_json::Value::Object(o) => {
+            HostValue::Object(o.iter().map(|(k, v)| (k.clone(), json_to_host(v))).collect())
+        }
     }
 }
 
