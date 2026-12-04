@@ -65,12 +65,18 @@ pub struct DashboardLayout {
     /// 卡片列表。顺序即屏幕顺序。
     #[serde(default)]
     pub cards: Vec<CardSlot>,
+    /// 卡片高度（px）。`None` 用 [`DEFAULT_ROW_HEIGHT`]。
+    ///
+    /// 网格每行等高，所以这是"所有卡片"的高度，不是某一张的。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_height: Option<u16>,
 }
 
 impl Default for DashboardLayout {
     fn default() -> Self {
         Self {
             cards: default_cards(),
+            row_height: None,
         }
     }
 }
@@ -105,7 +111,10 @@ impl DashboardLayout {
                 out.push(d);
             }
         }
-        DashboardLayout { cards: out }
+        DashboardLayout {
+            cards: out,
+            row_height: self.row_height,
+        }
     }
 }
 
@@ -120,6 +129,41 @@ pub struct CardSlot {
     /// 列表类卡片最多显示几条。`None` 用卡片自己的默认值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// 占几列（1..=6）。`None` 用卡片类型的默认宽度。
+    ///
+    /// 存列数而不是百分比：列数是用户能理解的单位（"我要它占一半"= 3），
+    /// 也能在约束不变的前提下调整总列数而不破坏已存的配置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u8>,
+}
+
+/// 工作台网格的列数。卡片宽度以"列"为单位，取值 1..=6。
+pub const GRID_COLUMNS: u8 = 6;
+
+/// 没配 `row_height` 时的卡片高度（px）。
+pub const DEFAULT_ROW_HEIGHT: u16 = 200;
+
+/// 一张卡片默认占几列。
+///
+/// 内置卡片（输入框、任务列表）默认整行：它们内容宽，并排会挤成一条缝。
+/// 扩展卡片默认半行（3 列）：小部件本来就该能并排。
+pub fn default_columns(id: &str) -> u8 {
+    if id.starts_with("ext:") {
+        3
+    } else {
+        GRID_COLUMNS
+    }
+}
+
+impl CardSlot {
+    /// 实际占的列数，已夹到 `1..=GRID_COLUMNS`。
+    ///
+    /// 手改配置写成 9 或 0 不该让整块布局崩掉：夹一下，行为可预测。
+    pub fn columns(&self) -> u8 {
+        self.width
+            .unwrap_or_else(|| default_columns(&self.id))
+            .clamp(1, GRID_COLUMNS)
+    }
 }
 
 fn yes() -> bool {
@@ -134,6 +178,7 @@ fn default_cards() -> Vec<CardSlot> {
             id: id.to_string(),
             visible: true,
             limit: None,
+            width: None,
         })
         .collect()
 }
@@ -1734,7 +1779,9 @@ mod tests {
                 id: "composer".into(),
                 visible: true,
                 limit: None,
+                width: None,
             }],
+            row_height: None,
         };
         let n = layout.normalized();
         assert_eq!(n.cards.len(), 5, "其余四张应被补上");
@@ -1749,9 +1796,10 @@ mod tests {
     fn normalized_drops_unknown_cards() {
         let layout = DashboardLayout {
             cards: vec![
-                CardSlot { id: "legacy-thing".into(), visible: true, limit: None },
-                CardSlot { id: "done".into(), visible: true, limit: None },
+                CardSlot { id: "legacy-thing".into(), visible: true, limit: None, width: None },
+                CardSlot { id: "done".into(), visible: true, limit: None, width: None },
             ],
+            row_height: None,
         };
         let n = layout.normalized();
         assert!(n.cards.iter().all(|c| c.id != "legacy-thing"));
@@ -1766,14 +1814,35 @@ mod tests {
     fn normalized_keeps_extension_cards() {
         let layout = DashboardLayout {
             cards: vec![
-                CardSlot { id: "ext:weather".into(), visible: true, limit: None },
-                CardSlot { id: "composer".into(), visible: true, limit: None },
+                CardSlot { id: "ext:weather".into(), visible: true, limit: None, width: None },
+                CardSlot { id: "composer".into(), visible: true, limit: None, width: None },
             ],
+            row_height: None,
         };
         let n = layout.normalized();
         assert!(n.cards.iter().any(|c| c.id == "ext:weather"), "扩展卡片要保留");
         assert_eq!(n.cards[0].id, "ext:weather", "顺序也不能变");
         assert_eq!(n.cards.len(), 6, "内置 5 张 + 扩展 1 张");
+    }
+
+    /// 宽度默认值：内置卡片整行、扩展卡片半行，手改越界要夹住。
+    ///
+    /// 夹而不是报错：手改配置写成 9 列不该让整块工作台打不开，
+    /// 行为可预测（当 6 列用）比"崩掉"好。
+    #[test]
+    fn card_columns_default_and_clamp() {
+        let slot = |id: &str, width: Option<u8>| CardSlot {
+            id: id.into(),
+            visible: true,
+            limit: None,
+            width,
+        };
+        assert_eq!(slot("composer", None).columns(), GRID_COLUMNS, "内置默认整行");
+        assert_eq!(slot("ext:weather", None).columns(), 3, "扩展默认半行");
+        assert_eq!(slot("ext:weather", Some(1)).columns(), 1);
+        assert_eq!(slot("ext:weather", Some(6)).columns(), 6);
+        assert_eq!(slot("ext:weather", Some(9)).columns(), GRID_COLUMNS, "越界夹到上界");
+        assert_eq!(slot("ext:weather", Some(0)).columns(), 1, "0 列夹到 1");
     }
 
     /// 布局要能往返：顺序和显隐都被记住。

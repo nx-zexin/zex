@@ -6719,43 +6719,62 @@ impl ChatView {
                 ),
         );
 
-        // ─── 按布局渲染 ───
+        // ─── 按布局渲染成网格 ───
         //
-        // 顺序、显隐、条数全来自 `config.dashboard`，不再是写死的一串。
-        // 空的条件（比如没有失败任务就不出那一块）仍然保留 —— 布局只决定
-        // "要不要显示这一类卡片"，"这一类有没有内容"是数据的事。
+        // 6 列网格：卡片用 width 指定占几列（1..=6），从左到右铺，满了换行。
+        //
+        // 用 gpui 原生的 `grid()` 而不是 flex + 百分比宽度：网格是 taffy 的
+        // CSS Grid 实现，列宽、行高、间距都由引擎算，卡片不用自己算宽度，
+        // 也不会出现"6 个 1/6 加 5 个 gap 超出 100%"那类问题。
         let layout = self.config.dashboard.normalized();
         let all_empty = running.is_empty() && failed.is_empty() && finished.is_empty();
+        let row_h = layout.row_height.unwrap_or(zex_app::config::DEFAULT_ROW_HEIGHT) as f32;
+
+        let mut grid = div()
+            .grid()
+            .grid_cols(zex_app::config::GRID_COLUMNS as u16)
+            .gap(px(16.0))
+            .w_full();
 
         for slot in layout.visible() {
-            match slot.id.as_str() {
+            let card: Option<AnyElement> = match slot.id.as_str() {
                 "composer" => {
                     // 打开工作台的第一件事通常是派活，而不是先翻旧任务
-                    col = col.child(self.render_composer(window, cx));
+                    Some(self.render_composer(window, cx))
                 }
                 "failed" if !failed.is_empty() => {
-                    col = col.child(self.render_task_section("需要处理", failed.clone(), cx));
+                    Some(self.render_task_section("需要处理", failed.clone(), cx))
                 }
                 "running" if !running.is_empty() => {
-                    col = col.child(self.render_task_section("正在执行", running.clone(), cx));
+                    Some(self.render_task_section("正在执行", running.clone(), cx))
                 }
                 "done" if !finished.is_empty() => {
                     // 默认 8 条：再多就把工作台撑得全是历史记录
                     let n = slot.limit.unwrap_or(8);
                     let shown: Vec<_> = finished.iter().take(n).copied().collect();
-                    col = col.child(self.render_task_section("最近完成", shown, cx));
+                    Some(self.render_task_section("最近完成", shown, cx))
                 }
-                "tips" if all_empty => {
-                    col = col.child(self.render_empty_tips());
-                }
+                "tips" if all_empty => Some(self.render_empty_tips()),
                 other if other.starts_with("ext:") => {
                     let ext_id = &other["ext:".len()..];
-                    col = col.child(self.render_ext_card(ext_id));
+                    Some(self.render_ext_card(ext_id))
                 }
-                _ => {}
-            }
+                _ => None,
+            };
+            let Some(card) = card else { continue };
+
+            grid = grid.child(
+                div()
+                    .col_span(slot.columns() as u16)
+                    // 等高：网格的意义就在这，参差不齐就不成网格了
+                    .h(px(row_h))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(card),
+            );
         }
 
+        col = col.child(grid);
         col.into_any_element()
     }
 

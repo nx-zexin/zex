@@ -60,6 +60,10 @@ pub struct UpdateArgs {
     /// 恢复出厂布局。
     #[serde(default)]
     pub reset: bool,
+
+    /// 卡片高度（px），省略保持不变。网格每行等高。
+    #[serde(default)]
+    pub row_height: Option<u16>,
 }
 
 /// 布局里的一张卡片。
@@ -73,6 +77,9 @@ pub struct CardArg {
     /// 列表类卡片最多显示几条。省略用卡片默认值。
     #[serde(default)]
     pub limit: Option<usize>,
+    /// 占几列（1..=6）。省略用卡片类型默认：内置卡片整行，扩展卡片半行。
+    #[serde(default)]
+    pub width: Option<u8>,
 }
 
 fn yes() -> bool {
@@ -131,6 +138,24 @@ impl UpdateDashboardLayout {
             });
         }
 
+        // 宽度写错（0、9）不能静默夹掉：模型会以为设成了 9 列
+        if let Some(bad) = args
+            .cards
+            .iter()
+            .find(|c| c.width.is_some_and(|w| !(1..=crate::config::GRID_COLUMNS).contains(&w)))
+        {
+            return Err(Error::BadArgs {
+                tool: UpdateDashboardLayout::NAME.into(),
+                message: format!(
+                    "卡片 `{}` 的 width 是 {}，只能取 1..={}（网格 {} 列）",
+                    bad.id,
+                    bad.width.unwrap_or(0),
+                    crate::config::GRID_COLUMNS,
+                    crate::config::GRID_COLUMNS
+                ),
+            });
+        }
+
         let layout = crate::config::DashboardLayout {
             cards: args
                 .cards
@@ -139,8 +164,10 @@ impl UpdateDashboardLayout {
                     id: c.id.clone(),
                     visible: c.visible,
                     limit: c.limit,
+                    width: c.width,
                 })
                 .collect(),
+            row_height: args.row_height,
         };
         // 补上没列出的默认卡片，顺序保持用户给的
         Ok(layout.normalized())
@@ -217,6 +244,9 @@ impl Tool for UpdateDashboardLayout {
          - `tips` 三句示例引导，只在一条任务都没有时出现\n\n\
          传**完整**布局（从上到下的顺序）。没列出的卡片会被补回默认位置，\
          所以想隐藏某张要显式写 visible: false，不能靠省略。\n\
+         每张卡片可用 width 指定占几列（1..=6）：6 是整行，3 是半行，\
+         两张 3 会并排、一张 6 会强制换行。内置卡片默认 6，扩展卡片默认 3。\n\
+         所有卡片等高，高度用 row_height 统一调（单位 px，默认 200）。\n\
          恢复默认用 `reset: true`。\n\
          改完立即生效，不需要重启。"
     }
@@ -261,6 +291,7 @@ mod tests {
             id: id.into(),
             visible,
             limit,
+            width: None,
         }
     }
 
@@ -272,6 +303,7 @@ mod tests {
             &UpdateArgs {
             cards: vec![],
             reset: false,
+            row_height: None,
             },
             &builtin(),
         )
@@ -286,6 +318,7 @@ mod tests {
             &UpdateArgs {
             cards: vec![arg("weather", true, None)],
             reset: false,
+            row_height: None,
             },
             &builtin(),
         )
@@ -302,6 +335,7 @@ mod tests {
             &UpdateArgs {
             cards: vec![arg("done", true, None), arg("done", false, None)],
             reset: false,
+            row_height: None,
             },
             &builtin(),
         )
@@ -316,6 +350,7 @@ mod tests {
             &UpdateArgs {
             cards: vec![arg("done", true, Some(3)), arg("composer", true, None)],
             reset: false,
+            row_height: None,
             },
             &builtin(),
         )
@@ -332,6 +367,7 @@ mod tests {
             &UpdateArgs {
             cards: vec![arg("done", false, None)],
             reset: true,
+            row_height: None,
             },
             &builtin(),
         )
@@ -352,6 +388,7 @@ mod tests {
                 })
                 .collect(),
             reset: false,
+            row_height: None,
             },
             &builtin(),
         )
@@ -370,6 +407,7 @@ mod tests {
             &UpdateArgs {
                 cards: vec![arg("ext:weather", true, None), arg("composer", true, None)],
                 reset: false,
+            row_height: None,
             },
             &known,
         )
