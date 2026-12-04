@@ -38,6 +38,7 @@ pub mod clip_image;
 pub mod clip_watch;
 
 #[cfg(feature = "ui")]
+pub mod gfx;
 pub mod host;
 pub use host::HostDataFn;
 

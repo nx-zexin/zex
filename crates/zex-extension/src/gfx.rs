@@ -1,0 +1,306 @@
+//! 脚本可用的 2D 绘制组件。
+//!
+//! 脚本拿不到窗口和 GPU 句柄：它把绘制指令算成一段 JSON 交给
+//! `Canvas().ops(...)`，由这里翻译成 gpui 的矢量绘制调用。好处是脚本侧
+//! 只依赖纯数据 —— 参数写错了最坏是这一帧画不出来，不会把宿主带崩。
+//!
+//! 指令格式（每条一个对象，按数组顺序画）：
+//!
+//! ```json
+//! [
+//!   {"t":"clear","fill":"#101014"},
+//!   {"t":"rect","x":8,"y":8,"w":80,"h":40,"r":6,"fill":"#8E7CFF","stroke":"#fff","sw":1},
+//!   {"t":"line","x1":0,"y1":0,"x2":100,"y2":100,"stroke":"#4ECDC4","sw":2},
+//!   {"t":"path","d":"M0 0 L40 0 Q60 20 40 40 Z","fill":"#FFB86C","stroke":"#fff","sw":1.5}
+//! ]
+//! ```
+//!
+//! 坐标是相对 canvas 左上角的逻辑像素。
+
+use std::sync::Arc;
+
+use gpui_shell::anyhow::Result;
+use gpui_shell::gpui::{
+    AnyElement, Background, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder,
+    ParentElement, Pixels, Point, Styled, Window, canvas, div, point, px, rgb, rgba, size,
+};
+use gpui_shell::{
+    COMPONENT_REGISTRY_API_VERSION, ArgumentDescriptor, ArgumentSchema, ComponentArgument,
+    ComponentDescriptor, ComponentMaterializer, ComponentPayload, ComponentRegistry,
+    ConstructorDescriptor, FrozenComponentRegistry, MaterializeRequest, MethodDescriptor,
+    RegistryError,
+};
+use serde_json::Value;
+
+/// 脚本 import 这个模块拿到组件。
+pub const MODULE: &str = "zex.canvas";
+
+/// 一个数值方法参数（宽/高）。
+#[derive(Debug)]
+struct Num(f32);
+/// 绘制指令 JSON。
+#[derive(Debug)]
+struct Ops(String);
+
+/// 组装给宿主用的冻结注册表。
+pub fn registry() -> Result<FrozenComponentRegistry, RegistryError> {
+    let mut registry = ComponentRegistry::new(COMPONENT_REGISTRY_API_VERSION, MODULE)?;
+    registry.register(
+        ComponentDescriptor::new("Canvas", Arc::new(CanvasMaterializer))
+            .with_documentation(
+                "一块可以自由绘制的画布。用 `Canvas()` 建，`.ops(json)` 交给它指令。",
+            )
+            .with_constructors(vec![ConstructorDescriptor::new("Canvas", Vec::new(), |_| {
+                Ok(ComponentPayload::new(()))
+            })])
+            .with_methods(vec![
+                number_method("width"),
+                number_method("height"),
+                MethodDescriptor::new(
+                    "ops",
+                    vec![ArgumentDescriptor::new("ops", ArgumentSchema::String)],
+                    |arguments| match arguments {
+                        [ComponentArgument::String(value)] => {
+                            Ok(ComponentPayload::new(Ops(value.clone())))
+                        }
+                        _ => Err("Canvas.ops 需要一个 JSON 字符串".to_string()),
+                    },
+                )
+                .with_documentation("绘制指令数组的 JSON 字符串，按顺序执行。"),
+            ]),
+    )?;
+    registry.freeze()
+}
+
+/// 宽/高是同一套逻辑，用下标区分，省一份重复。
+fn number_method(name: &'static str) -> MethodDescriptor {
+    let doc: &'static str = match name {
+        "width" => "画布宽度（逻辑像素）。",
+        _ => "画布高度（逻辑像素）。",
+    };
+    MethodDescriptor::new(
+        name,
+        vec![ArgumentDescriptor::new(name, ArgumentSchema::Number)],
+        move |arguments| match arguments {
+            [ComponentArgument::Number(value)] => Ok(ComponentPayload::new(Num(*value as f32))),
+            _ => Err(format!("Canvas.{name} 需要一个数字")),
+        },
+    )
+    .with_documentation(doc)
+}
+
+struct CanvasMaterializer;
+
+impl ComponentMaterializer for CanvasMaterializer {
+    fn materialize(&self, mut request: MaterializeRequest<'_>) -> Result<AnyElement> {
+        let mut width: Option<f32> = None;
+        let mut height: Option<f32> = None;
+        let mut raw = String::new();
+        for method in request.methods() {
+            match method.name() {
+                "width" => width = method.payload().downcast_ref::<Num>().map(|n| n.0),
+                "height" => height = method.payload().downcast_ref::<Num>().map(|n| n.0),
+                "ops" => {
+                    if let Some(ops) = method.payload().downcast_ref::<Ops>() {
+                        raw = ops.0.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 解析失败就画成空画布：一张图没了，不该连累整个界面
+        let ops: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+        let element = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| paint(&ops, bounds, window),
+        );
+
+        let mut wrapper = div();
+        if let Some(w) = width {
+            wrapper = wrapper.w(px(w));
+        }
+        if let Some(h) = height {
+            wrapper = wrapper.h(px(h));
+        }
+        request.finish(wrapper.child(element))
+    }
+}
+
+/// 把一条指令画到窗口上。
+fn paint(ops: &[Value], bounds: Bounds<Pixels>, window: &mut Window) {
+    for op in ops {
+        match op.get("t").and_then(Value::as_str).unwrap_or_default() {
+            "clear" => {
+                if let Some(color) = fill_of(op) {
+                    window.paint_quad(quad(bounds, 0.0, color, None, 0.0));
+                }
+            }
+            "rect" => {
+                let area = Bounds::new(
+                    at(bounds, num(op, "x"), num(op, "y")),
+                    size(px(num(op, "w")), px(num(op, "h"))),
+                );
+                let stroke = stroke_of(op);
+                let width = num(op, "sw");
+                if fill_of(op).is_some() || stroke.is_some() {
+                    window.paint_quad(quad(
+                        area,
+                        num(op, "r"),
+                        fill_of(op).unwrap_or_default(),
+                        stroke,
+                        width,
+                    ));
+                }
+            }
+            "line" => {
+                let mut builder = PathBuilder::stroke(px(num(op, "sw").max(1.0)));
+                builder.move_to(at(bounds, num(op, "x1"), num(op, "y1")));
+                builder.line_to(at(bounds, num(op, "x2"), num(op, "y2")));
+                if let Ok(path) = builder.build() {
+                    if let Some(color) = stroke_of(op).or_else(|| fill_of(op)) {
+                        window.paint_path(path, color);
+                    }
+                }
+            }
+            "path" => {
+                let Some(d) = op.get("d").and_then(Value::as_str) else {
+                    continue;
+                };
+                let filled = fill_of(op);
+                let stroke = stroke_of(op);
+                let mut builder = if filled.is_some() {
+                    PathBuilder::fill()
+                } else {
+                    PathBuilder::stroke(px(num(op, "sw").max(1.0)))
+                };
+                trace_path(&mut builder, d, bounds);
+                if let Ok(path) = builder.build() {
+                    if let Some(color) = filled.or(stroke) {
+                        window.paint_path(path, color);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 一个圆角矩形块。
+fn quad(
+    bounds: Bounds<Pixels>,
+    radius: f32,
+    fill: Hsla,
+    stroke: Option<Hsla>,
+    stroke_width: f32,
+) -> PaintQuad {
+    PaintQuad {
+        bounds,
+        corner_radii: Corners::all(px(radius)),
+        background: Background::from(fill),
+        border_widths: Edges::all(px(stroke_width)),
+        border_color: stroke.unwrap_or_default(),
+        border_style: BorderStyle::default(),
+    }
+}
+
+/// 画布内的相对坐标 → 窗口坐标。
+fn at(bounds: Bounds<Pixels>, x: f32, y: f32) -> Point<Pixels> {
+    point(bounds.origin.x + px(x), bounds.origin.y + px(y))
+}
+
+fn num(op: &Value, key: &str) -> f32 {
+    op.get(key).and_then(Value::as_f64).unwrap_or(0.0) as f32
+}
+
+fn fill_of(op: &Value) -> Option<Hsla> {
+    op.get("fill").and_then(Value::as_str).and_then(parse_hex)
+}
+
+fn stroke_of(op: &Value) -> Option<Hsla> {
+    op.get("stroke").and_then(Value::as_str).and_then(parse_hex)
+}
+
+/// `#RRGGBB` 或 `#RRGGBBAA`（前缀 `#` 可省）。
+fn parse_hex(text: &str) -> Option<Hsla> {
+    let hex = text.trim().trim_start_matches('#');
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    match hex.len() {
+        6 => Some(rgb(value).into()),
+        8 => Some(rgba(value).into()),
+        _ => None,
+    }
+}
+
+/// 简化版 SVG 路径：支持 M / L / Q / C / Z，绝对坐标。
+///
+/// 不做相对命令和弧线：卡片里的图形用不到，写了也测不过来。
+fn trace_path(builder: &mut PathBuilder, d: &str, bounds: Bounds<Pixels>) {
+    let mut command = ' ';
+    let mut values: Vec<f32> = Vec::new();
+    let mut chars = d.chars().peekable();
+
+    let flush = |command: char, values: &mut Vec<f32>, builder: &mut PathBuilder| {
+        let mut it = values.drain(..);
+        match command {
+            'M' => {
+                if let (Some(x), Some(y)) = (it.next(), it.next()) {
+                    builder.move_to(at(bounds, x, y));
+                }
+            }
+            'L' => {
+                if let (Some(x), Some(y)) = (it.next(), it.next()) {
+                    builder.line_to(at(bounds, x, y));
+                }
+            }
+            'Q' => {
+                if let (Some(cx), Some(cy), Some(x), Some(y)) = (it.next(), it.next(), it.next(), it.next())
+                {
+                    builder.curve_to(at(bounds, x, y), at(bounds, cx, cy));
+                }
+            }
+            'C' => {
+                if let (Some(c1x), Some(c1y), Some(c2x), Some(c2y), Some(x), Some(y)) = (
+                    it.next(),
+                    it.next(),
+                    it.next(),
+                    it.next(),
+                    it.next(),
+                    it.next(),
+                ) {
+                    builder.cubic_bezier_to(
+                        at(bounds, x, y),
+                        at(bounds, c1x, c1y),
+                        at(bounds, c2x, c2y),
+                    );
+                }
+            }
+            'Z' => builder.close(),
+            _ => {}
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_alphabetic() {
+            flush(command, &mut values, builder);
+            command = ch.to_ascii_uppercase();
+        } else if ch.is_ascii_digit() || ch == '-' || ch == '.' || ch == ' ' || ch == ',' {
+            if ch == ' ' || ch == ',' {
+                continue;
+            }
+            let mut text = String::from(ch);
+            while let Some(next) = chars.peek() {
+                if next.is_ascii_digit() || *next == '.' {
+                    text.push(*next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if let Ok(v) = text.parse::<f32>() {
+                values.push(v);
+            }
+        }
+    }
+    flush(command, &mut values, builder);
+}

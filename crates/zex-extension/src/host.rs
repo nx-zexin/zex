@@ -137,7 +137,10 @@ impl ExtensionHost {
         // 也不会和 App 的借用打架；重复调用是空操作。
         crate::clip_watch::start();
 
-        let runtime = ShellRuntime::new(cx)
+        // 带上 zex 自己的绘制组件：脚本 `import { Canvas } from "zex.canvas"`
+        let components = crate::gfx::registry()
+            .map_err(|e| zex_core::Error::Other(format!("绘制组件注册失败: {e}")))?;
+        let runtime = ShellRuntime::new_with_components(cx, components)
             .map_err(|e| zex_core::Error::Other(format!("无法创建扩展运行时: {e}")))?;
 
         Ok(Self {
