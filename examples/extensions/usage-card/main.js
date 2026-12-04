@@ -1,6 +1,6 @@
-// 今日用量：消息条数 + token。
+// 今日用量：消息条数为主，token 用强调色。
 import { View, div } from "gpui-kit";
-import { v_flex } from "gpui-base";
+import { v_flex, h_flex } from "gpui-base";
 import { hostUsage } from "zex.usage-card";
 
 function fmtTokens(n) {
@@ -16,16 +16,23 @@ export default class UsageCard extends View {
 
     return v_flex()
       .size_full()
-      .gap(6)
-      .p(14)
-      
+      .p(16)
+      .gap(10)
+      .justify_between()
       .child(div().text_xs().text_color(c.muted_foreground).child("今日用量"))
-      .child(div().text_lg().text_color(c.foreground).child(usage.messages + " 条"))
       .child(
-        div()
-          .text_xs()
-          .text_color(c.muted_foreground)
-          .child(fmtTokens(usage.tokens) + " tokens"),
+        h_flex()
+          .items_center()
+          .gap(6)
+          .child(div().text_3xl().font_semibold().text_color(c.foreground).child(String(usage.messages)))
+          .child(div().text_xs().text_color(c.muted_foreground).child("条")),
+      )
+      .child(
+        h_flex()
+          .items_center()
+          .gap(6)
+          .child(div().text_sm().text_color(c.primary).child(fmtTokens(usage.tokens)))
+          .child(div().text_xs().text_color(c.muted_foreground).child("tokens")),
       );
   }
 }
