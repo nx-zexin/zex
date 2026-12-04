@@ -13798,7 +13798,9 @@ impl ChatView {
             .h(px(20.0))
             .flex()
             .items_center()
-            .justify_end()
+            // 左对齐：刻度和按钮都从同一条竖线起头。右对齐会让箭头
+            // 比横线往右缩一截，看着像是另一个控件的装饰
+            .justify_start()
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -13813,7 +13815,12 @@ impl ChatView {
                 } else {
                     IconName::ChevronDown
                 })
-                .text_size(px(11.0))
+                // 刻度的视觉宽度是 13px；图标四周有内边距，字号要给它
+                // 留出余量，否则实际画出来比横线窄一圈
+                .text_size(px(20.0))
+                // 尺寸对上之后左边还差一截：svg 图形自带留白，视觉左缘
+                // 比容器左缘靠里。挪回来，箭头才和短横同一条竖线起头
+                .ml(px(-4.0))
                 .text_color(rgb(palette().text_dim)),
             )
             .into_any_element()
