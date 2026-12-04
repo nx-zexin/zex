@@ -13577,6 +13577,11 @@ impl ChatView {
             .flex_col()
             .items_end()
             .pr(px(2.0))
+            // 整个「上按钮 + 刻度 + 下按钮」一起垂直居中。
+            // 不能让刻度自己 flex_1 撑满：那样按钮会被顶到容器两端，
+            // 和中间那截刻度隔着一大片空白，看着像两个不相干的东西
+            .justify_center()
+            .gap_1()
             .overflow_hidden();
 
         let n = marks.len();
@@ -13608,14 +13613,10 @@ impl ChatView {
         }
 
         let mut ticks = div()
-            .flex_1()
-            .min_h(px(0.0))
             .w_full()
             .flex()
             .flex_col()
             .items_end()
-            // 条数少于窗口时上下对称：位置感靠居中才有
-            .justify_center()
             .gap_1();
 
         for (idx, text) in marks[start..start + w].iter().cloned() {
