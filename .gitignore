@@ -10,3 +10,6 @@ __pycache__/
 *.pyc
 assets/icon/gen/
 assets/icon/ref-z.png
+
+# gpui-shell 每次运行都会重写的类型声明，文件头自己要求 gitignore
+**/gpui-kit.d.ts
