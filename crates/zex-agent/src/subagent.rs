@@ -94,6 +94,13 @@ struct Entry {
     session: SessionId,
     /// 派生它的主会话。
     parent: SessionId,
+    /// 是不是**本次运行**派出去的。
+    ///
+    /// `restore()` 会把库里所有历史条目都捞回来（跨会话、跨天），
+    /// 那些是"上次甚至上周的团队"。它们要能在侧栏点开、能 `send_message`
+    /// 追问，所以必须留在表里；但 `wait_for_agents` 不该把它们的完整结果
+    /// 再吐一遍 —— 那正是"几万 token 历史反复灌进上下文"的来源。
+    spawned_here: bool,
     status: SubAgentStatus,
     result: Option<String>,
     /// 叫停这个 agent 的开关。跨轮次有效。
@@ -230,6 +237,7 @@ impl AgentRegistry {
                 description,
                 session,
                 parent,
+                spawned_here: true,
                 status: SubAgentStatus::Running,
                 result: None,
                 cancel,
@@ -413,6 +421,9 @@ impl AgentRegistry {
                         description: r.description,
                         session: SessionId::from(r.session_id),
                         parent: SessionId::from(r.parent_session),
+                        // 库里捞回来的一律算历史：重启后不该再有"待交代"
+                        // 的旧结果，否则第一次 wait 就把陈年报告全吐出来
+                        spawned_here: false,
                         status,
                         result: r.result,
                         cancel: Arc::new(AtomicBool::new(false)),
@@ -454,13 +465,31 @@ impl AgentRegistry {
             .collect()
     }
 
-    /// 属于某个父会话、且还没交代过的子智能体。
+    /// 属于某个父会话、**本次运行派出去的**、且还没交代过的子智能体。
+    ///
+    /// 三个条件缺一不可：
+    /// - 父会话对得上（注册表全进程共用）
+    /// - 是本次运行 spawn 的（`restore` 捞回来的历史不算"要等的结果"）
+    /// - 没交代过（同一份结果不该每轮重来一遍）
     pub fn pending_of(&self, parent: &SessionId) -> Vec<SubAgentInfo> {
         let reported = zex_core::sync::lock_or_panic(&self.reported, "已汇报表");
-        self.snapshot_of(parent)
-            .into_iter()
-            .filter(|a| !reported.contains(&(parent.clone(), a.id.clone())))
-            .collect()
+        let map = zex_core::sync::lock_or_panic(&self.agents, "子智能体表");
+        let mut list: Vec<SubAgentInfo> = map
+            .iter()
+            .filter(|(_, e)| &e.parent == parent && e.spawned_here)
+            .filter(|(id, _)| !reported.contains(&(parent.clone(), (*id).clone())))
+            .map(|(id, e)| SubAgentInfo {
+                id: id.clone(),
+                role: e.role.clone(),
+                description: e.description.clone(),
+                session: e.session.clone(),
+                parent: e.parent.clone(),
+                status: e.status.clone(),
+                result: e.result.clone(),
+            })
+            .collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list
     }
 
     /// 记下这些结果已经交代过。
@@ -740,6 +769,7 @@ mod tests {
             description: format!("{id} 的活"),
             session: SessionId::generate(),
             parent: parent.clone(),
+            spawned_here: true,
             status,
             result: Some(format!("{id} 的结果")),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -776,6 +806,30 @@ mod tests {
         assert_eq!(first.len(), 1);
         reg.mark_reported(&mine, &first);
         assert!(reg.pending_of(&mine).is_empty(), "同一份结果不该再来一次");
+    }
+
+    /// 从库里恢复的历史条目不算"要等的结果"。
+    ///
+    /// 回归测试：`restore()` 会把历史全捞回来，早先 `pending_of` 只看
+    /// 父会话，于是重启后第一次 wait 就把该会话的陈年报告整份吐出来
+    /// —— 实测一次 33 KB。
+    #[test]
+    fn restored_history_is_not_waited_on() {
+        let reg = AgentRegistry::new();
+        let mine = SessionId::generate();
+        {
+            let mut map = reg.agents.lock().unwrap();
+            let mut old = entry("old-1", &mine, SubAgentStatus::Completed);
+            old.spawned_here = false; // restore() 捞回来的
+            map.insert("old-1".into(), old);
+            map.insert("new-1".into(), entry("new-1", &mine, SubAgentStatus::Completed));
+        }
+        // 团队名单里历史成员还在：能点开看、能追问
+        assert_eq!(reg.snapshot_of(&mine).len(), 2, "历史成员不该从名单消失");
+        // 但等待只针对本次派的
+        let pending = reg.pending_of(&mine);
+        assert_eq!(pending.len(), 1, "只该等本次派出去的");
+        assert_eq!(pending[0].id, "new-1");
     }
 
     /// 还在跑的 agent 不能记账：记了下一轮就等不到它了。
@@ -1021,6 +1075,7 @@ mod fixes {
                 description: "卡住的".into(),
                 session: SessionId::generate(),
                 parent: SessionId::generate(),
+                spawned_here: true,
                 status: SubAgentStatus::Running,
                 result: None,
                 cancel: Arc::new(AtomicBool::new(false)),
@@ -1051,6 +1106,7 @@ mod fixes {
                 description: "卡住的".into(),
                 session: SessionId::generate(),
                 parent: SessionId::generate(),
+                spawned_here: true,
                 status: SubAgentStatus::Running,
                 result: None,
                 cancel: Arc::new(AtomicBool::new(false)),
@@ -1114,6 +1170,7 @@ mod fixes {
                     description: "完成的".into(),
                     session: SessionId::generate(),
                     parent: SessionId::generate(),
+                    spawned_here: true,
                     status: SubAgentStatus::Completed,
                     result: Some("好了".into()),
                     cancel: Arc::new(AtomicBool::new(false)),
@@ -1126,6 +1183,7 @@ mod fixes {
                     description: "卡住的".into(),
                     session: SessionId::generate(),
                     parent: SessionId::generate(),
+                    spawned_here: true,
                     status: SubAgentStatus::Running,
                     result: None,
                     cancel: Arc::new(AtomicBool::new(false)),
