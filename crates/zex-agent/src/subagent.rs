@@ -11,7 +11,7 @@
 //! 父 agent 通过 `spawn_agent` / `team_status` / `wait_for_agents` 三个工具
 //! 驱动这套机制。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -124,6 +124,12 @@ struct Deps {
 /// 全局一个，所有会话共用。
 pub struct AgentRegistry {
     agents: Mutex<HashMap<String, Entry>>,
+    /// 已经通过 `wait_for_agents` 交代过的 (父会话, agent id)。
+    ///
+    /// 注册表是**全进程共用**的：多个会话、多个任务都往里放 agent。
+    /// 没有这张表的话，同一份结果会被一次次塞回上下文 —— 实测一个
+    /// 几十万 token 的历史全被重复灌进去。
+    reported: Mutex<HashSet<(SessionId, String)>>,
     deps: OnceLock<Deps>,
 }
 
@@ -138,6 +144,7 @@ impl AgentRegistry {
     pub fn new() -> Self {
         AgentRegistry {
             agents: Mutex::new(HashMap::new()),
+            reported: Mutex::new(HashSet::new()),
             deps: OnceLock::new(),
         }
     }
@@ -435,6 +442,59 @@ impl AgentRegistry {
         list
     }
 
+    /// 属于某个父会话的子智能体。
+    ///
+    /// 注册表是全进程共用的，直接用 `snapshot()` 会把别的会话、别的任务
+    /// 留下的 agent 一起给出去 —— 模型看到一堆「我没派过」的活，既花
+    /// token 又容易误判。
+    pub fn snapshot_of(&self, parent: &SessionId) -> Vec<SubAgentInfo> {
+        self.snapshot()
+            .into_iter()
+            .filter(|a| &a.parent == parent)
+            .collect()
+    }
+
+    /// 属于某个父会话、且还没交代过的子智能体。
+    pub fn pending_of(&self, parent: &SessionId) -> Vec<SubAgentInfo> {
+        let reported = zex_core::sync::lock_or_panic(&self.reported, "已汇报表");
+        self.snapshot_of(parent)
+            .into_iter()
+            .filter(|a| !reported.contains(&(parent.clone(), a.id.clone())))
+            .collect()
+    }
+
+    /// 记下这些结果已经交代过。
+    ///
+    /// 只记**已结束**的：还在跑的那些下一轮要接着等，提前记账会让它们
+    /// 从等待名单里消失。
+    pub fn mark_reported(&self, parent: &SessionId, list: &[SubAgentInfo]) {
+        let mut reported = zex_core::sync::lock_or_panic(&self.reported, "已汇报表");
+        for a in list {
+            if a.status.is_done() {
+                reported.insert((parent.clone(), a.id.clone()));
+            }
+        }
+    }
+
+    /// 把某个会话里还在跑的 agent 标成放弃（超时用）。
+    ///
+    /// 必须按会话收窄：别的会话的任务没在等，不该被这边的时间线牵连。
+    fn abandon_running_of(&self, parent: &SessionId) {
+        let mut map = zex_core::sync::lock_or_panic(&self.agents, "子智能体表");
+        let mut changed = false;
+        for entry in map.values_mut() {
+            if &entry.parent == parent && matches!(entry.status, SubAgentStatus::Running) {
+                entry.cancel.store(true, Ordering::Relaxed);
+                entry.status = SubAgentStatus::Failed("等待超时，已放弃".into());
+                changed = true;
+            }
+        }
+        drop(map);
+        if changed {
+            self.broadcast();
+        }
+    }
+
     /// 等到全部子 agent 结束，或超时。
     pub async fn wait_all(&self, timeout: Duration) -> Vec<SubAgentInfo> {
         let deadline = tokio::time::Instant::now() + timeout;
@@ -554,8 +614,10 @@ impl Tool for TeamStatus {
          在等结果或者想确认某个子任务有没有卡住时用。"
     }
 
-    async fn call(&self, _cx: &dyn ToolCtx, _args: EmptyArgs) -> Result<ToolOutput> {
-        let list = self.registry.snapshot();
+    async fn call(&self, cx: &dyn ToolCtx, _args: EmptyArgs) -> Result<ToolOutput> {
+        // 只看本会话派出去的：注册表全进程共用，直接给全部会把别的任务
+        // 的 agent 报成「你的团队」
+        let list = self.registry.snapshot_of(cx.session_id());
         if list.is_empty() {
             return Ok(ToolOutput::ok("当前没有子智能体在运行。"));
         }
@@ -611,6 +673,10 @@ impl Tool for WaitForAgents {
         // 自己轮询而不是交给 `wait_all`：那个函数只有超时才返回，而超时会
         // 把还在跑的 agent 标成失败。用户按停止不该有这个副作用 —— 子智能体
         // 该继续在后台跑，只是不再有人等它的结果。
+        // 只等**本会话**派出去、且还没交代过的那些。
+        // 注册表是全进程共用的：不过滤的话，别的会话、别的任务留下的
+        // agent 会被一起报回来，几万 token 的历史重复灌进上下文。
+        let parent = cx.session_id().clone();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
         let list = loop {
             if cx.is_cancelled() {
@@ -619,18 +685,23 @@ impl Tool for WaitForAgents {
                      结果不会回到当前对话。",
                 ));
             }
-            let list = self.registry.snapshot();
+            let list = self.registry.pending_of(&parent);
+            if list.is_empty() {
+                break list;
+            }
             if list.iter().all(|a| a.status.is_done()) {
                 break list;
             }
             if tokio::time::Instant::now() >= deadline {
-                self.registry.abandon_running();
-                break self.registry.snapshot();
+                self.registry.abandon_running_of(&parent);
+                break self.registry.pending_of(&parent);
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         };
         if list.is_empty() {
-            return Ok(ToolOutput::ok("没有子智能体需要等待。"));
+            return Ok(ToolOutput::ok(
+                "当前会话没有新的子智能体结果需要等待（之前的结果已经返回过）。",
+            ));
         }
         let pending = list.iter().filter(|a| !a.status.is_done()).count();
         let mut out = String::new();
@@ -652,6 +723,8 @@ impl Tool for WaitForAgents {
         if pending > 0 {
             out.push_str(&format!("还有 {pending} 个没跑完。"));
         }
+        // 记账：同一份结果不该在下一轮被再要一遍
+        self.registry.mark_reported(&parent, &list);
         Ok(ToolOutput::ok(out))
     }
 }
@@ -659,6 +732,82 @@ impl Tool for WaitForAgents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 造一条表项：省得每个测试都抄一遍字段。
+    fn entry(id: &str, parent: &SessionId, status: SubAgentStatus) -> Entry {
+        Entry {
+            role: "coder".into(),
+            description: format!("{id} 的活"),
+            session: SessionId::generate(),
+            parent: parent.clone(),
+            status,
+            result: Some(format!("{id} 的结果")),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 注册表是全进程共用的，快照必须能按会话切开。
+    #[test]
+    fn snapshot_of_only_returns_own_session() {
+        let reg = AgentRegistry::new();
+        let mine = SessionId::generate();
+        let other = SessionId::generate();
+        {
+            let mut map = reg.agents.lock().unwrap();
+            map.insert("mine-1".into(), entry("mine-1", &mine, SubAgentStatus::Completed));
+            map.insert("other-1".into(), entry("other-1", &other, SubAgentStatus::Completed));
+        }
+        let list = reg.snapshot_of(&mine);
+        assert_eq!(list.len(), 1, "别的会话的 agent 不该出现");
+        assert_eq!(list[0].id, "mine-1");
+        assert!(reg.snapshot().len() == 2, "全局快照本身不变");
+    }
+
+    /// 交代过的结果不再重复返回 —— 这是"每次都占几万 token"的直接原因。
+    #[test]
+    fn reported_results_are_not_returned_again() {
+        let reg = AgentRegistry::new();
+        let mine = SessionId::generate();
+        {
+            let mut map = reg.agents.lock().unwrap();
+            map.insert("a".into(), entry("a", &mine, SubAgentStatus::Completed));
+        }
+        let first = reg.pending_of(&mine);
+        assert_eq!(first.len(), 1);
+        reg.mark_reported(&mine, &first);
+        assert!(reg.pending_of(&mine).is_empty(), "同一份结果不该再来一次");
+    }
+
+    /// 还在跑的 agent 不能记账：记了下一轮就等不到它了。
+    #[test]
+    fn running_agents_stay_pending() {
+        let reg = AgentRegistry::new();
+        let mine = SessionId::generate();
+        {
+            let mut map = reg.agents.lock().unwrap();
+            map.insert("run".into(), entry("run", &mine, SubAgentStatus::Running));
+        }
+        let list = reg.pending_of(&mine);
+        reg.mark_reported(&mine, &list);
+        assert_eq!(reg.pending_of(&mine).len(), 1, "未结束的必须还在名单里");
+    }
+
+    /// 记账按会话分：A 交代过不影响 B 拿自己的结果。
+    #[test]
+    fn reported_bookkeeping_is_per_session() {
+        let reg = AgentRegistry::new();
+        let a = SessionId::generate();
+        let b = SessionId::generate();
+        {
+            let mut map = reg.agents.lock().unwrap();
+            map.insert("a1".into(), entry("a1", &a, SubAgentStatus::Completed));
+            map.insert("b1".into(), entry("b1", &b, SubAgentStatus::Completed));
+        }
+        let list_a = reg.pending_of(&a);
+        reg.mark_reported(&a, &list_a);
+        assert!(reg.pending_of(&a).is_empty());
+        assert_eq!(reg.pending_of(&b).len(), 1, "B 的结果不该被 A 的记账带走");
+    }
 
     #[test]
     fn empty_registry_has_no_agents() {
@@ -687,6 +836,102 @@ mod tests {
         let r = AgentRegistry::new();
         let list = r.wait_all(Duration::from_secs(5)).await;
         assert!(list.is_empty());
+    }
+
+    /// 一个只用来传会话 id 的工具上下文。
+    struct Ctx {
+        session: SessionId,
+    }
+
+    impl ToolCtx for Ctx {
+        fn cwd(&self) -> &std::path::Path {
+            std::path::Path::new("/tmp")
+        }
+        fn session_id(&self) -> &SessionId {
+            &self.session
+        }
+        fn resolve_path(&self, raw: &str) -> Result<std::path::PathBuf> {
+            Ok(std::path::PathBuf::from(raw))
+        }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    /// `wait_for_agents` 不能为**别的会话**的 agent 干等。
+    ///
+    /// 回归测试：注册表全进程共用，早先直接 `snapshot()` 取全部，
+    /// 于是别的任务甩下的子智能体会让这次等待白等满超时。
+    #[tokio::test]
+    async fn wait_ignores_other_sessions_agents() {
+        let reg = Arc::new(AgentRegistry::new());
+        let mine = SessionId::generate();
+        let other = SessionId::generate();
+        {
+            let mut map = reg.agents.lock().unwrap();
+            map.insert("foreign".into(), entry("foreign", &other, SubAgentStatus::Running));
+        }
+        let tool = WaitForAgents {
+            registry: reg.clone(),
+        };
+        let started = std::time::Instant::now();
+        let out = tool
+            .call(
+                &Ctx { session: mine },
+                WaitArgs {
+                    timeout_seconds: Some(5),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "不该为别的会话的 agent 干等到超时"
+        );
+        assert!(out.content.contains("没有新的子智能体结果"), "{}", out.content);
+    }
+
+    /// `wait_for_agents` 只报本会话的结果，别的会话一个字都不带。
+    #[tokio::test]
+    async fn wait_reports_only_own_agents() {
+        let reg = Arc::new(AgentRegistry::new());
+        let mine = SessionId::generate();
+        let other = SessionId::generate();
+        {
+            let mut map = reg.agents.lock().unwrap();
+            map.insert("mine-1".into(), entry("mine-1", &mine, SubAgentStatus::Completed));
+            map.insert("foreign".into(), entry("foreign", &other, SubAgentStatus::Completed));
+        }
+        let tool = WaitForAgents {
+            registry: reg.clone(),
+        };
+        let out = tool
+            .call(
+                &Ctx { session: mine.clone() },
+                WaitArgs {
+                    timeout_seconds: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.content.contains("mine-1"), "{}", out.content);
+        assert!(!out.content.contains("foreign"), "别的会话不该出现: {}", out.content);
+
+        // 再等一次：已经交代过的结果不再重复返回
+        let again = tool
+            .call(
+                &Ctx { session: mine },
+                WaitArgs {
+                    timeout_seconds: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            again.content.contains("没有新的子智能体结果"),
+            "{}",
+            again.content
+        );
     }
 
     #[test]
