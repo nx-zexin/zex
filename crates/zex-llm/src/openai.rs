@@ -169,6 +169,26 @@ pub fn parse_chunk(data: &str) -> Result<Vec<StreamEvent>> {
     let v: Value = serde_json::from_str(data)
         .map_err(|e| Error::llm_fatal(format!("无法解析流式片段: {e}（原文: {data}）"), None))?;
 
+    // 端点会把错误塞进流里（限流、内容审核、后端故障、上下文超限）。
+    // 不认它的话，流就这么断了，上层只能看到"工具参数不是合法 JSON"
+    // 这种和真实原因毫无关系的报错 —— 用户会去改工具调用，而真正该做
+    // 的是等一会儿或者换个说法。
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        let code = err.get("code").and_then(Value::as_str).unwrap_or("");
+        return Err(Error::llm_fatal(
+            if code.is_empty() {
+                format!("服务端流内错误: {message}")
+            } else {
+                format!("服务端流内错误（{code}）: {message}")
+            },
+            None,
+        ));
+    }
+
     let mut out = Vec::new();
 
     // usage 可能出现在任意 chunk（通常在最后一个）
@@ -385,6 +405,28 @@ pub async fn stream_chat(
 mod tests {
     use super::*;
     use zex_core::{Risk, ToolCall, ToolCallId, ToolSpec};
+
+    /// 服务端把错误放进流里时，要如实报出来。
+    ///
+    /// 回归测试：不认这个字段的话，流断了之后上层只会看到"工具参数不是
+    /// 合法 JSON"，用户于是去改工具调用，而真正该做的是等一会儿再说。
+    #[test]
+    fn in_stream_error_is_surfaced() {
+        let err = parse_chunk(
+            r#"{"error":{"message":"rate limit exceeded","code":"rate_limit"}}"#,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("rate limit exceeded"), "{msg}");
+        assert!(msg.contains("rate_limit"), "{msg}");
+    }
+
+    /// 正常片段不能被误判成错误。
+    #[test]
+    fn normal_chunk_has_no_error() {
+        let out = parse_chunk(r#"{"choices":[{"delta":{"content":"hi"}}]}"#).unwrap();
+        assert_eq!(out.len(), 1);
+    }
 
     /// 空 blob 的图片必须在出口被滤掉。
     ///

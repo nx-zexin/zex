@@ -287,6 +287,8 @@ impl Accumulator {
     pub fn finish(self) -> Result<CollectedResponse> {
         // 先记下来：下面的循环会消耗 self.calls，而"为什么坏"要一起判断
         let cut_off = is_truncated(self.stop_reason.as_deref());
+        // 连结束原因都没有 = 流是断的，不是模型写错了 JSON
+        let ended_without_reason = self.stop_reason.is_none();
         let mut tool_calls = Vec::with_capacity(self.calls.len());
         for (index, (id, name, args)) in self.calls {
             let name = name.ok_or_else(|| Error::Llm {
@@ -314,6 +316,22 @@ impl Accumulator {
                             args.chars().count(),
                             e.column()
                         ),
+                    };
+                }
+                if ended_without_reason {
+                    // 没有 finish_reason 说明这一轮不是"正常写完"的：
+                    // 连接中途断了，或者服务端把流掐了。此时参数必然残缺，
+                    // 报成"JSON 不合法"会把用户引向错误的方向 ——
+                    // 模型没写错，是没写完。
+                    return Error::Llm {
+                        message: format!(
+                            "工具 `{name}` 的参数没接收完：流在给出结束原因之前就断了                             （已收到 {} 字符，停在第 {} 列）。重发一次通常就好；                             反复出现的话，检查网络或端点稳定性。原文开头: {}",
+                            args.chars().count(),
+                            e.column(),
+                            excerpt(&args, ARGS_EXCERPT_CHARS)
+                        ),
+                        status: None,
+                        retryable: true,
                     };
                 }
                 Error::Llm {
@@ -553,6 +571,29 @@ mod tests {
         assert!(err.to_string().contains("不是合法 JSON"), "{err}");
     }
 
+    /// 流断了（没有 finish_reason）时，半截参数不能报成"语法错"。
+    ///
+    /// 回归测试：真实事故里服务端把错误塞进流然后掐断连接，用户看到的是
+    /// 「工具 spawn_agent 的参数不是合法 JSON: EOF while parsing a string」，
+    /// 于是去怀疑模型写错了 JSON —— 而模型其实一个字都没写错，是没写完。
+    #[test]
+    fn cut_stream_is_not_blamed_on_json_syntax() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some("call_1".into()),
+            name: Some("spawn_agent".into()),
+            args_delta: "{\"description\": \"测".into(),
+        });
+        // 没有 Done 事件 = 流在给出结束原因之前就断了
+        let err = acc.finish().unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("不是合法 JSON"), "不该甩锅给 JSON 语法: {msg}");
+        assert!(msg.contains("没接收完"), "{msg}");
+        assert!(msg.contains("重发"), "得告诉用户怎么办: {msg}");
+        assert!(err.is_retryable(), "断流是可重试的，不该让用户自己猜");
+    }
+
     #[test]
     fn broken_tool_args_error_keeps_only_an_excerpt() {
         // 写大文件时参数有一整个文件那么大。错误消息如果整段回显，
@@ -564,6 +605,12 @@ mod tests {
             id: Some("call_1".into()),
             name: Some("fs_write".into()),
             args_delta: big,
+        });
+        // 有结束原因才是"写完了但语法错"这条路；没有的话会走
+        // 「流断了」那条（见 cut_stream_is_not_blamed_on_json_syntax）
+        acc.push(StreamEvent::Done {
+            usage: Usage::default(),
+            stop_reason: Some("stop".into()),
         });
         let err = acc.finish().unwrap_err();
         let msg = err.to_string();
