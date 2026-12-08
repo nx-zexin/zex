@@ -3361,7 +3361,13 @@ impl ChatView {
                     let owner = self
                         .team
                         .iter()
-                        .find(|a| a.session == session.as_str())
+                        .find(|a| {
+                            mirrors_into_active(
+                                &a.session,
+                                &a.parent_session,
+                                &self.active_session,
+                            )
+                        })
                         .map(|a| a.id.clone())
                         // 兜底：TeamUpdated 走的是 try_send，主对话流式输出
                         // 时通道可能被 token 挤满，团队事件就丢了。查一次库
@@ -3371,7 +3377,13 @@ impl ChatView {
                                 .list_sub_agents()
                                 .ok()?
                                 .into_iter()
-                                .find(|r| r.session_id == session.as_str())
+                                .find(|r| {
+                                    mirrors_into_active(
+                                        &r.session_id,
+                                        &r.parent_session,
+                                        &self.active_session,
+                                    )
+                                })
                                 .map(|r| r.id)
                         });
                     if let Some(agent) = owner {
@@ -3682,6 +3694,19 @@ impl ChatView {
 }
 
 // ─── 渲染辅助 ───
+
+/// 子智能体的动作该不该回流进 `active` 这个会话。
+///
+/// 两个条件都要满足：
+/// - 它的会话不是 `active` 自己（否则那是主对话，本来就该显示）；
+/// - 它是由 `active` 派出去的（`parent_session` 对得上）。
+///
+/// 少了后半条，别的会话派出的子智能体会把自己的执行过程写进
+/// 用户正在看的会话里 —— 两条会话的内容串在一起，用户看到的是
+/// 「我没让它干这个」。
+fn mirrors_into_active(agent_session: &str, agent_parent: &str, active: &str) -> bool {
+    agent_session != active && agent_parent == active
+}
 
 /// 把表单里的文本解析成计划。返回 `None` 表示输入不合法。
 fn schedule_from_form(
@@ -16094,6 +16119,39 @@ fn parse_mcp_fields(
         args,
         env: map,
     })
+}
+
+#[cfg(test)]
+mod subagent_routing {
+    use super::mirrors_into_active;
+
+    /// 本会话派出的子智能体：动作回流到本会话，用户不用点进去也知道它在干什么。
+    #[test]
+    fn own_subagent_mirrors() {
+        assert!(mirrors_into_active("sub-1", "main", "main"));
+    }
+
+    /// 别的会话派出的子智能体：不能进当前会话。
+    ///
+    /// 回归测试：早先只比对 `agent_session != active`，于是任何后台会话的
+    /// 子智能体都把执行过程写进了用户正在看的那个会话，看起来像串台。
+    #[test]
+    fn foreign_subagent_does_not_mirror() {
+        assert!(!mirrors_into_active("sub-2", "other", "main"));
+    }
+
+    /// 主对话自己：它不是子智能体，本来就走正常流式显示，不该重复回流。
+    #[test]
+    fn main_session_never_mirrors() {
+        assert!(!mirrors_into_active("main", "main", "main"));
+    }
+
+    /// 挂在别的会话下、但会话 id 恰好等于 active 的畸形数据也不能回流。
+    #[test]
+    fn self_parented_subagent_does_not_mirror() {
+        assert!(!mirrors_into_active("main", "main", "main"));
+        assert!(!mirrors_into_active("x", "main", "x"));
+    }
 }
 
 #[cfg(test)]
