@@ -220,7 +220,9 @@ impl AgentRegistry {
         }
         let sub_mode = sub_cfg.mode;
         let mut agent = Agent::new(sub_cfg, deps.tools.clone(), deps.store.clone())?
-            .with_shared_approvals(deps.broker.clone());
+            .with_shared_approvals(deps.broker.clone())
+            // 白板跟着父会话：子 agent 的结论要写进父 agent 能看见的那块
+            .with_parent_session(parent.clone());
         let session = agent.session_id().clone();
         // 把模式记在子会话上：send_message 恢复它时据此还原，
         // 不然那条路径又会退回默认档
@@ -280,7 +282,7 @@ impl AgentRegistry {
             message: "注册表尚未初始化".into(),
         })?;
 
-        let (session, cancel) = {
+        let (session, cancel, parent_of) = {
             let mut map = zex_core::sync::lock_or_panic(&self.agents, "子智能体表");
             let entry = map.get_mut(to).ok_or_else(|| Error::ToolFailed {
                 tool: "send_message".into(),
@@ -294,7 +296,11 @@ impl AgentRegistry {
             }
             entry.status = SubAgentStatus::Running;
             entry.result = None;
-            (entry.session.clone(), entry.cancel.clone())
+            (
+                entry.session.clone(),
+                entry.cancel.clone(),
+                entry.parent.clone(),
+            )
         };
 
         // 上一轮如果是被叫停的，开关还是按下状态，得复位
@@ -308,7 +314,9 @@ impl AgentRegistry {
         }
         let mut agent = Agent::resume(resume_cfg, deps.tools.clone(), deps.store.clone(), session)?
             .with_shared_approvals(deps.broker.clone())
-            .with_cancel_flag(cancel);
+            .with_cancel_flag(cancel)
+            // 追问的也是同一个父会话的白板（父会话记在表项里）
+            .with_parent_session(parent_of.clone());
 
         let ev_tx = deps.ev_tx.clone();
         let this = self.clone();

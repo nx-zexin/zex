@@ -591,6 +591,11 @@ pub fn attach_team_tools(
     tools.push(Arc::new(TerminateAgent {
         registry: registry.clone(),
     }));
+    // 白板：**故意不放进 TEAM_TOOLS 的剔除名单** —— 子智能体必须能读写它，
+    // 否则多智能体之间就没有公共通道了
+    tools.push(Arc::new(zex_agent::board::Whiteboard {
+        store: store.clone(),
+    }));
     registry.install(agent_cfg, tools.clone(), store, ev_tx, broker);
     (registry, tools)
 }
@@ -769,6 +774,9 @@ pub fn spawn_core(
     }));
     tools.push(Arc::new(zex_agent::subagent::TerminateAgent {
         registry: registry.clone(),
+    }));
+    tools.push(Arc::new(zex_agent::board::Whiteboard {
+        store: store.clone(),
     }));
     // 面板开关：和团队工具同一批注册，因为它俩是一件事的两半 ——
     // 派了活、看进度、把人叫出来

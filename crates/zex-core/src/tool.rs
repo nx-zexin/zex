@@ -105,6 +105,14 @@ pub trait ToolCtx: Send + Sync {
     /// 当前会话 id。
     fn session_id(&self) -> &SessionId;
 
+    /// 共享工作区（白板）归属的会话。
+    ///
+    /// 默认等于自己的会话。子智能体要覆盖成**父会话** —— 白板存在的
+    /// 意义就是让同一批 agent 互相看见，每个子 agent 各写一块等于没写。
+    fn board_session(&self) -> &SessionId {
+        self.session_id()
+    }
+
     /// 把用户/模型给的路径解析为绝对路径。
     ///
     /// 实现方**必须**归一化（消解 `..`、展开 `~`、解析符号链接），

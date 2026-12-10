@@ -26,6 +26,7 @@ pub mod msg;
 pub mod session;
 pub mod subagents;
 pub mod tasks;
+pub mod whiteboard;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

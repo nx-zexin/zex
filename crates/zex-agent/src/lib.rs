@@ -11,6 +11,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 #![warn(missing_docs)]
 
+pub mod board;
 pub mod approval;
 pub mod compress;
 pub mod context;
@@ -279,6 +280,11 @@ pub struct Agent {
     tools: Vec<Arc<dyn ErasedTool>>,
     history: Vec<Message>,
     session: SessionId,
+    /// 派生它的会话。`None` = 自己就是根。
+    ///
+    /// 白板要靠它决定归属：子智能体的留言必须写进父会话那块，
+    /// 否则父 agent 读不到子 agent 的结论，"沟通"就不成立。
+    parent_session: Option<SessionId>,
     store: Store,
     policy: Policy,
     approvals: Arc<ApprovalBroker>,
@@ -371,6 +377,7 @@ impl Agent {
             tools,
             history,
             session,
+            parent_session: None,
             store,
             policy,
             approvals: Arc::new(ApprovalBroker::new()),
@@ -379,6 +386,37 @@ impl Agent {
             cancelled: Arc::new(AtomicBool::new(false)),
             inbox: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// 标记这个 agent 由哪个会话派生。
+    ///
+    /// 子智能体在 `spawn` 时设上；根 agent 不设（`None`）。
+    pub fn with_parent_session(mut self, parent: SessionId) -> Self {
+        self.parent_session = Some(parent);
+        self
+    }
+
+    /// 白板归属的会话：子 agent 写父会话那块，根 agent 写自己的。
+    fn board_session(&self) -> &SessionId {
+        self.parent_session.as_ref().unwrap_or(&self.session)
+    }
+
+    /// 一轮结束：根 agent 关掉这一轮的白板。
+    ///
+    /// 子 agent 不关 —— 那块是父会话的，它只是借用；子 agent 收尾时把
+    /// 父会话的白板关掉，父 agent 下一句就没地方写了。
+    ///
+    /// 白板没开过时这是个空操作（`close_board` 返回 `None`）。关掉的
+    /// 白板仍可回溯（还在 `whiteboards` 表里），只是不再接收留言；
+    /// 下次需要时 `open_board` 会开一块新的 —— 这就是"任务完成即关闭，
+    /// 下次再开"的落点。
+    fn close_board_if_root(&self) {
+        if self.parent_session.is_some() {
+            return;
+        }
+        if let Err(e) = self.store.close_board(self.session.as_str()) {
+            tracing::warn!(error = %e, "关闭白板失败");
+        }
     }
 
     /// 新建 agent（带持久化与权限闸门）。
@@ -838,6 +876,7 @@ impl Agent {
                         },
                     };
                     let _ = self.drain_inbox(events);
+                    self.close_board_if_root();
                     self.emit(
                         CoreEvent::TurnEnded {
                             session: self.session.clone(),
@@ -899,6 +938,7 @@ impl Agent {
                 );
 
                 let ctx = AgentCtx::new(self.cfg.cwd.clone(), self.session.clone())
+                    .with_board(self.board_session().clone())
                     .with_cancel(self.cancelled.clone());
                 let out = self.dispatch_gated(&ctx, call, risk, &turn, events).await;
                 let image = out
@@ -956,6 +996,9 @@ impl Agent {
         // 下一轮请求就能看到；同时回执让界面把它从待办里划掉 —— 否则界面
         // 会在 `TurnEnded` 之后把它当 follow-up 再发一遍，同一句话做两次。
         let _ = self.drain_inbox(events);
+
+        // 任务收尾：这一轮的白板到此为止
+        self.close_board_if_root();
 
         self.emit(
             CoreEvent::TurnEnded {
@@ -1665,6 +1708,64 @@ mod tests {
             "test-model",
             PathBuf::from("/tmp"),
         )
+    }
+
+    /// 白板归属：根 agent 用自己的会话，子 agent 用父会话。
+    ///
+    /// 这是"多智能体共用一块白板"的全部依据 —— 归属算错，
+    /// 子 agent 的结论就写进了父 agent 读不到的地方。
+    #[test]
+    fn board_session_follows_parent() {
+        let store = Store::in_memory().unwrap();
+        let agent = Agent::new(test_cfg(), vec![], store.clone()).unwrap();
+        assert_eq!(agent.board_session(), &agent.session, "根 agent 用自己的会话");
+
+        let parent = agent.session.clone();
+        let child = Agent::new(test_cfg(), vec![], store)
+            .unwrap()
+            .with_parent_session(parent.clone());
+        assert_eq!(child.board_session(), &parent, "子 agent 指父会话");
+        assert_ne!(child.session, parent, "子 agent 自己的会话是另一个");
+    }
+
+    /// 一轮结束要关掉白板，下一轮开的是新的一块。
+    ///
+    /// 不关的话白板上会一直堆着历史讨论，读一次就把上下文填满。
+    #[test]
+    fn closing_board_starts_fresh_next_time() {
+        let store = Store::in_memory().unwrap();
+        let agent = Agent::new(test_cfg(), vec![], store.clone()).unwrap();
+        let session = agent.session.as_str().to_string();
+
+        let first = store.open_board(&session).unwrap();
+        store.post_note(&first.id, "parent", "这一轮的结论").unwrap();
+
+        agent.close_board_if_root();
+
+        let second = store.open_board(&session).unwrap();
+        assert_ne!(first.id, second.id, "应当是新的一块");
+        assert!(store.notes(&second.id, None).unwrap().is_empty());
+    }
+
+    /// 子 agent 收尾不能关父会话的白板。
+    #[test]
+    fn child_does_not_close_parent_board() {
+        let store = Store::in_memory().unwrap();
+        let root = Agent::new(test_cfg(), vec![], store.clone()).unwrap();
+        let session = root.session.as_str().to_string();
+        let board = store.open_board(&session).unwrap();
+
+        let child = Agent::new(test_cfg(), vec![], store.clone())
+            .unwrap()
+            .with_parent_session(root.session.clone());
+        child.close_board_if_root();
+
+        // 父会话的白板还开着：子 agent 只借用，不负责收摊
+        assert!(
+            store.active_board(&session).unwrap().is_some(),
+            "父会话的白板被误关了"
+        );
+        assert_eq!(store.active_board(&session).unwrap().unwrap().id, board.id);
     }
 
     #[test]

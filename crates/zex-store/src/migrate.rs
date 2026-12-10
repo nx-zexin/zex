@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use zex_core::{Error, Result};
 
 /// 当前 schema 版本。新增迁移时 +1。
-pub const LATEST: i64 = 7;
+pub const LATEST: i64 = 8;
 
 /// 跑完所有未应用的迁移。
 pub fn run(conn: &Connection) -> Result<()> {
@@ -32,6 +32,7 @@ pub fn run(conn: &Connection) -> Result<()> {
             4 => v5_subagent_parent(conn)?,
             5 => v6_automations(conn)?,
             6 => v7_session_instructions(conn)?,
+            7 => v8_whiteboards(conn)?,
             other => {
                 // 正常情况下不可达：version 已在上面校验过 <= LATEST
                 return Err(Error::Store(format!("迁移分支缺失: 版本 {other}")));
@@ -268,6 +269,46 @@ fn v7_session_instructions(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v8：会话白板。
+///
+/// 两块表分开存而不是把留言塞进一个 JSON 列：留言是**追加**的，
+/// 每条都要能按 seq 增量读；塞进 JSON 就得整块读改写，两个 agent
+/// 同时写还会互相覆盖。
+///
+/// `closed_at` 承担生命周期：一轮任务结束就关，下次需要再开新的。
+/// 已关闭的白板不删 —— 用户回看"当时它们商量了什么"要靠它。
+fn v8_whiteboards(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS whiteboards (
+            id          TEXT PRIMARY KEY,
+            -- 归属的根会话（子智能体的留言也记在这里）
+            session_id  TEXT NOT NULL,
+            created_at  INTEGER NOT NULL,
+            -- NULL = 还开着
+            closed_at   INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_whiteboards_session
+            ON whiteboards(session_id, closed_at);
+
+        CREATE TABLE IF NOT EXISTS whiteboard_notes (
+            -- 自增序号即"第几条"，增量读靠它
+            seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+            board_id    TEXT NOT NULL,
+            author      TEXT NOT NULL,
+            content     TEXT NOT NULL,
+            created_at  INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_notes_board ON whiteboard_notes(board_id, seq);
+        "#,
+    )
+    .map_err(|e| Error::Store(format!("v8 迁移失败: {e}")))?;
+    Ok(())
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,7 +341,9 @@ mod tests {
                 "messages",
                 "sessions",
                 "sub_agents",
-                "tasks"
+                "tasks",
+                "whiteboard_notes",
+                "whiteboards"
             ]
         );
     }

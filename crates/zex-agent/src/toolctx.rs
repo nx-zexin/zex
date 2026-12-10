@@ -14,6 +14,8 @@ use zex_core::{Result, SessionId};
 pub struct AgentCtx {
     cwd: PathBuf,
     session: SessionId,
+    /// 白板归属的会话。子 agent 指向父会话。
+    board: SessionId,
     /// 本轮的中断开关。`None` 表示这个上下文不受取消控制（测试里常见）。
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -22,10 +24,17 @@ impl AgentCtx {
     /// 新建。
     pub fn new(cwd: PathBuf, session: SessionId) -> Self {
         AgentCtx {
+            board: session.clone(),
             cwd,
             session,
             cancel: None,
         }
+    }
+
+    /// 把白板归属指到另一个会话（子智能体指父会话）。
+    pub fn with_board(mut self, board: SessionId) -> Self {
+        self.board = board;
+        self
     }
 
     /// 接上本轮的中断开关，供工具在长跑中间查看。
@@ -42,6 +51,10 @@ impl ToolCtx for AgentCtx {
 
     fn session_id(&self) -> &SessionId {
         &self.session
+    }
+
+    fn board_session(&self) -> &SessionId {
+        &self.board
     }
 
     fn resolve_path(&self, raw: &str) -> Result<PathBuf> {
