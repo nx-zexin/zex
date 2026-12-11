@@ -1051,6 +1051,12 @@ struct ChatView {
     history_cursor: Option<usize>,
     /// 开始回溯前的草稿，回溯回来要还原。
     history_draft: String,
+    /// 各会话**没发出去**的草稿：会话 id → 文本。
+    ///
+    /// 输入框是同一个实例（重建 `TextareaState` 会丢焦点、输入法和光标），
+    /// 所以切换会话时必须自己把内容搬走。不搬的话，在 A 会话说了一半的话
+    /// 会原样出现在 B 的输入框里 —— 接着发出去就串到另一个会话了。
+    drafts: std::collections::HashMap<String, String>,
     /// 哪些卡片被**展开**了（默认折叠的那几种：思考过程、技能正文）。
     ///
     /// 和 `collapsed_tools` 是反过来的两套：思考动辄几百上千字、技能正文
@@ -1658,6 +1664,7 @@ impl ChatView {
             input_history: restored_history,
             history_cursor: None,
             history_draft: String::new(),
+            drafts: std::collections::HashMap::new(),
             expanded_tools: std::collections::HashSet::new(),
             collapsed_tools: std::collections::HashSet::new(),
             hovered_mark: None,
@@ -2675,6 +2682,8 @@ impl ChatView {
 
         self.input
             .update(cx, |state, cx| state.set_value("", window, cx));
+        // 发出去了就不再是草稿：留着的话切走再切回来会"复活"刚发的内容
+        self.drafts.remove(&self.active_session);
         // 派了活就要看到它跑：从工作台自动进入对话视图
         self.mode = ViewMode::Chat;
 
@@ -3599,6 +3608,19 @@ impl ChatView {
                 history,
                 sessions,
             } => {
+                // 走之前先把没发出去的内容扣下来，挂在**旧会话**名下；
+                // 走之后把输入框换成目标会话自己的草稿。输入框是共用实例，
+                // 不搬的话它会跟着切到新会话 —— 在 A 打了一半的话出现在
+                // B 里，接着发出去就是串台。
+                let typed = self.input.read(cx).value().to_string();
+                let draft = carry_draft(
+                    &mut self.drafts,
+                    &self.active_session,
+                    &session,
+                    &typed,
+                );
+                self.input
+                    .update(cx, |st, cx| st.set_value(draft, window, cx));
                 // 整体替换而不是追加：切换会话是"换一个世界"，
                 // 旧消息一条都不该留下。
                 self.messages = history_to_items(&history);
@@ -3706,6 +3728,28 @@ impl ChatView {
 /// 「我没让它干这个」。
 fn mirrors_into_active(agent_session: &str, agent_parent: &str, active: &str) -> bool {
     agent_session != active && agent_parent == active
+}
+
+/// 切换会话时搬运输入框草稿，返回进入新会话后输入框应有的内容。
+///
+/// 输入框是**同一个实例**（重建 `TextareaState` 会丢焦点、输入法和光标），
+/// 所以切换会话时必须自己把内容搬走。不搬的话，在 A 会话说了一半的话会
+/// 原样出现在 B 的输入框里 —— 接着发出去就串到另一个会话了。
+///
+/// 空内容不存草稿：留一条空字符串在表里，等于把"这个会话有过草稿"这件事
+/// 记住，可它什么也没有。
+fn carry_draft(
+    drafts: &mut std::collections::HashMap<String, String>,
+    leaving: &str,
+    arriving: &str,
+    typed: &str,
+) -> String {
+    if typed.trim().is_empty() {
+        drafts.remove(leaving);
+    } else {
+        drafts.insert(leaving.to_string(), typed.to_string());
+    }
+    drafts.get(arriving).cloned().unwrap_or_default()
 }
 
 /// 把表单里的文本解析成计划。返回 `None` 表示输入不合法。
@@ -16151,6 +16195,64 @@ mod subagent_routing {
     fn self_parented_subagent_does_not_mirror() {
         assert!(!mirrors_into_active("main", "main", "main"));
         assert!(!mirrors_into_active("x", "main", "x"));
+    }
+}
+
+#[cfg(test)]
+mod drafts {
+    use super::carry_draft;
+    use std::collections::HashMap;
+
+    /// 在 A 打了一半就切走：内容要留在 A 名下，不能跟过去。
+    ///
+    /// 回归测试：输入框是同一个 `TextareaState` 实例，早先切换会话时
+    /// 没人搬内容，于是 A 的草稿原样出现在 B 的输入框里 —— 接着发出去
+    /// 就串到另一个会话了。
+    #[test]
+    fn leaving_session_keeps_its_draft() {
+        let mut drafts = HashMap::new();
+        let shown = carry_draft(&mut drafts, "ses_a", "ses_b", "在 A 打了一半的话");
+        assert_eq!(shown, "", "B 的输入框应当是空的");
+        assert_eq!(drafts.get("ses_a").map(String::as_str), Some("在 A 打了一半的话"));
+    }
+
+    /// 切回自己的会话，草稿要还原。
+    #[test]
+    fn returning_restores_draft() {
+        let mut drafts = HashMap::new();
+        carry_draft(&mut drafts, "ses_a", "ses_b", "A 的草稿");
+        let shown = carry_draft(&mut drafts, "ses_b", "ses_a", "");
+        assert_eq!(shown, "A 的草稿");
+    }
+
+    /// 两个会话各留各的，互不覆盖。
+    #[test]
+    fn drafts_are_per_session() {
+        let mut drafts = HashMap::new();
+        carry_draft(&mut drafts, "ses_a", "ses_b", "A 的");
+        carry_draft(&mut drafts, "ses_b", "ses_c", "B 的");
+        assert_eq!(drafts.get("ses_a").map(String::as_str), Some("A 的"));
+        assert_eq!(drafts.get("ses_b").map(String::as_str), Some("B 的"));
+    }
+
+    /// 空输入不占位：留个空字符串等于记住"这个会话有过草稿"，可它什么都没有。
+    #[test]
+    fn blank_input_is_not_stored() {
+        let mut drafts = HashMap::new();
+        carry_draft(&mut drafts, "ses_a", "ses_b", "有内容");
+        carry_draft(&mut drafts, "ses_a", "ses_b", "   ");
+        assert!(!drafts.contains_key("ses_a"), "清空后不该留着空草稿");
+    }
+
+    /// 发出去之后草稿要清掉，否则切走再切回来会"复活"已发送的内容。
+    #[test]
+    fn sent_message_does_not_come_back() {
+        let mut drafts = HashMap::new();
+        carry_draft(&mut drafts, "ses_a", "ses_b", "马上要发的话");
+        // 发送路径会 remove
+        drafts.remove("ses_a");
+        let shown = carry_draft(&mut drafts, "ses_b", "ses_a", "");
+        assert_eq!(shown, "", "已发送的内容不该再出现");
     }
 }
 
