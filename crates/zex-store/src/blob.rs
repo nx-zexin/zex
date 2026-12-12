@@ -109,6 +109,43 @@ fn digest(bytes: &[u8]) -> String {
     s
 }
 
+/// 标准 base64 解码，遇非法字符返回 `None`。
+///
+/// 只在迁移旧数据时用到：那些消息把图片直接存成了 base64。
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for ch in s.bytes() {
+        let v = match ch {
+            b'A'..=b'Z' => u32::from(ch - b'A'),
+            b'a'..=b'z' => u32::from(ch - b'a') + 26,
+            b'0'..=b'9' => u32::from(ch - b'0') + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            // 换行、空白是 MIME 换行留下的，跳过
+            b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 /// 标准 base64 编码（带 `=` 补齐）。
 fn base64_encode(bytes: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -200,6 +237,27 @@ mod tests {
         let id = s.put(b"abc").expect("存");
         // "abc" 的标准 base64
         assert_eq!(s.get_base64(&id).expect("取").as_deref(), Some("YWJj"));
+    }
+
+    /// 编解码往返：迁移旧数据靠它。
+    #[test]
+    fn base64_round_trip() {
+        for data in [
+            &b"abc"[..],
+            &b"abcd"[..],
+            &[0u8, 255, 128, 7][..],
+            &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'][..],
+        ] {
+            let enc = base64_encode(data);
+            assert_eq!(base64_decode(&enc).as_deref(), Some(data), "往返失败: {enc}");
+        }
+    }
+
+    /// 非法输入返回 None，而不是瞎猜。
+    #[test]
+    fn base64_rejects_garbage() {
+        assert!(base64_decode("!!!!").is_none());
+        assert!(base64_decode("").is_none());
     }
 
     fn walk(dir: &Path) -> Vec<PathBuf> {

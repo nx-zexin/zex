@@ -4,6 +4,7 @@
 //! tool_calls），每变一次就改表结构不可持续。
 
 use rusqlite::params;
+use zex_core::message::{ImageRef, Part};
 use zex_core::{Error, Message, Result, SessionId};
 
 use crate::{Store, now};
@@ -38,6 +39,115 @@ impl Store {
                 },
             )
             .map_err(|e| Error::Store(format!("统计用量失败: {e}")))
+        })
+    }
+
+    /// 把历史消息里内联的 base64 图片搬进 blob 存储，payload 只留引用。
+    ///
+    /// 返回搬走的图片张数。**幂等**：已经是引用的记录会被跳过，
+    /// 跑两次不会把同一张图搬两遍。
+    ///
+    /// 搬完之后数据库该缩一截 —— 但 SQLite 不会自己把空出来的页还给
+    /// 文件系统，得再 [`vacuum`](Self::vacuum) 一次。
+    pub fn externalize_inline_images(&self) -> Result<usize> {
+        // 先用 SQL 粗筛：只有提到 image、且还没带 blob: 引用的行才可能有活干。
+        // 全表两万多行，逐行反序列化不划算。
+        let rows: Vec<(i64, String)> = self.with_conn(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT id, payload FROM messages
+                     WHERE payload LIKE '%\"type\":\"image\"%'
+                       AND payload NOT LIKE '%\"blob_id\":\"blob:%'",
+                )
+                .map_err(|e| Error::Store(format!("查内联图片失败: {e}")))?;
+            let it = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| Error::Store(format!("读内联图片失败: {e}")))?;
+            it.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| Error::Store(format!("读内联图片失败: {e}")))
+        })?;
+
+        let mut moved = 0usize;
+        for (row_id, payload) in rows {
+            // 只处理用户消息：图片只出现在这里，别的类型原样不动
+            let Ok(Message::User { content }) = serde_json::from_str::<Message>(&payload) else {
+                continue;
+            };
+            let mut changed = false;
+            let new_content: Vec<Part> = content
+                .into_iter()
+                .map(|p| match p {
+                    Part::Image(img) if !crate::blob::BlobStore::is_ref(&img.blob_id) => {
+                        let Some(bytes) = crate::blob::base64_decode(&img.blob_id) else {
+                            tracing::warn!(
+                                target: "zex::store",
+                                row = row_id,
+                                "图片 base64 解不开，原样保留"
+                            );
+                            return Part::Image(img);
+                        };
+                        match self.blobs().put(&bytes) {
+                            Ok(blob_id) => {
+                                changed = true;
+                                moved += 1;
+                                Part::Image(ImageRef {
+                                    media_type: img.media_type,
+                                    blob_id,
+                                })
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    target: "zex::store",
+                                    row = row_id,
+                                    error = %e,
+                                    "图片落盘失败，原样保留"
+                                );
+                                Part::Image(img)
+                            }
+                        }
+                    }
+                    other => other,
+                })
+                .collect();
+            if !changed {
+                continue;
+            }
+            let json = serde_json::to_string(&Message::User {
+                content: new_content,
+            })
+            .map_err(|e| Error::Store(format!("序列化消息失败: {e}")))?;
+            self.with_conn(|c| {
+                c.execute(
+                    "UPDATE messages SET payload = ?1 WHERE id = ?2",
+                    params![json, row_id],
+                )
+                .map_err(|e| Error::Store(format!("回写消息失败: {e}")))
+            })?;
+        }
+        Ok(moved)
+    }
+
+    /// 给整个库留一份快照。
+    ///
+    /// 用 `VACUUM INTO` 而不是复制文件：WAL 模式下直接 copy 主库文件
+    /// 拿不到 WAL 里那部分已提交的改动，等于备份了一个旧状态。
+    /// 这个方式生成的是一致快照。
+    pub fn snapshot_to(&self, path: &std::path::Path) -> Result<()> {
+        let p = path.to_string_lossy().replace('\'', "''");
+        self.with_conn(|c| {
+            c.execute_batch(&format!("VACUUM INTO '{p}'"))
+                .map_err(|e| Error::Store(format!("备份失败: {e}")))
+        })
+    }
+
+    /// 整理数据库文件，把空闲页还给文件系统。
+    ///
+    /// 搬走图片之后必须跑一次，否则文件大小一点不变 —— SQLite 只是把
+    /// 腾出来的页标成空闲，留给下次写入复用。
+    pub fn vacuum(&self) -> Result<()> {
+        self.with_conn(|c| {
+            c.execute_batch("VACUUM")
+                .map_err(|e| Error::Store(format!("VACUUM 失败: {e}")))
         })
     }
 
@@ -260,5 +370,89 @@ mod tests {
         .unwrap();
         let msgs = s.load_messages(&sid).unwrap();
         assert_eq!(msgs.len(), 1, "坏数据应被跳过而不是让整个会话不可读");
+    }
+}
+
+#[cfg(test)]
+mod externalize_tests {
+    use super::*;
+    use crate::blob::BlobStore;
+
+    /// 内联的 base64 图片要搬进 blob 存储，payload 只留引用。
+    #[test]
+    fn moves_inline_image_to_blob() {
+        let store = Store::in_memory().expect("建库");
+        let sid = store.create_session("", "m", "/tmp").expect("会话").id;
+        // "abc" 的标准 base64
+        let msg = Message::User {
+            content: vec![
+                Part::Text {
+                    text: "看图".into(),
+                },
+                Part::Image(ImageRef {
+                    media_type: "image/png".into(),
+                    blob_id: "YWJj".into(),
+                }),
+            ],
+        };
+        store.append_message(&sid, &msg, 0).expect("写");
+
+        let moved = store.externalize_inline_images().expect("迁移");
+        assert_eq!(moved, 1, "该搬走一张图");
+
+        let back = store.load_messages(&sid).expect("读回");
+        let Message::User { content } = &back[0].message else {
+            panic!("还该是用户消息");
+        };
+        let Some(Part::Image(img)) = content.get(1) else {
+            panic!("图片还在");
+        };
+        assert!(BlobStore::is_ref(&img.blob_id), "应换成引用，实际 {}", img.blob_id);
+        assert_eq!(
+            store.blobs().get(&img.blob_id).expect("取").as_deref(),
+            Some(&b"abc"[..]),
+            "blob 里该是原字节"
+        );
+        // 文本没被动
+        assert_eq!(content[0].as_text(), Some("看图"));
+    }
+
+    /// 跑第二遍不该再搬，也不该改坏已迁移的记录。
+    #[test]
+    fn is_idempotent() {
+        let store = Store::in_memory().expect("建库");
+        let sid = store.create_session("", "m", "/tmp").expect("会话").id;
+        let msg = Message::User {
+            content: vec![Part::Image(ImageRef {
+                media_type: "image/png".into(),
+                blob_id: "YWJj".into(),
+            })],
+        };
+        store.append_message(&sid, &msg, 0).expect("写");
+        assert_eq!(store.externalize_inline_images().expect("第一次"), 1);
+        assert_eq!(store.externalize_inline_images().expect("第二次"), 0, "幂等");
+    }
+
+    /// 解不开的 base64 原样留着，别把消息弄坏。
+    #[test]
+    fn keeps_undecodable_payload() {
+        let store = Store::in_memory().expect("建库");
+        let sid = store.create_session("", "m", "/tmp").expect("会话").id;
+        let msg = Message::User {
+            content: vec![Part::Image(ImageRef {
+                media_type: "image/png".into(),
+                blob_id: "!!!!".into(),
+            })],
+        };
+        store.append_message(&sid, &msg, 0).expect("写");
+        assert_eq!(store.externalize_inline_images().expect("迁移"), 0);
+        let back = store.load_messages(&sid).expect("读回");
+        let Message::User { content } = &back[0].message else {
+            unreachable!()
+        };
+        let Some(Part::Image(img)) = content.first() else {
+            unreachable!()
+        };
+        assert_eq!(img.blob_id, "!!!!", "坏数据原样保留");
     }
 }

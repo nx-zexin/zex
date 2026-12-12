@@ -15987,6 +15987,39 @@ fn launch(cfg: zex_app::config::ResolvedConfig, cx: &mut gpui::App) {
     let cwd_str = cwd.display().to_string();
     let store = Arc::new(agent.store().clone());
     let history = history_to_items(agent.history());
+
+    // 把历史消息里内联的 base64 图片搬到 blobs/ 下，payload 只留引用。
+    //
+    // 放后台跑：要读几十兆 base64、写几十兆文件，还会 VACUUM 整个库，
+    // 卡在启动路径上窗口要白屏好几秒。搬完库会小一大截，内存里也不再
+    // 因为回看历史而把整会话的图解一遍。
+    {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let bak = zex_app::db_path().with_extension("bak-images");
+            // 动的是历史数据，先留一份能退回去的快照。已有快照就不再占地方。
+            if !bak.exists() {
+                match store.snapshot_to(&bak) {
+                    Ok(()) => tracing::info!(path = %bak.display(), "已备份数据库"),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "备份失败，跳过图片外置");
+                        return;
+                    }
+                }
+            }
+            match store.externalize_inline_images() {
+                // 0 表示没有内联图片可搬（第二次启动以后都是这样）
+                Ok(0) => {}
+                Ok(n) => {
+                    tracing::info!(count = n, "已把内联图片搬到 blobs/");
+                    if let Err(e) = store.vacuum() {
+                        tracing::warn!(error = %e, "整理数据库失败（不影响使用）");
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "图片外置失败"),
+            }
+        });
+    }
     let tasks = load_tasks(agent.store());
     let handles = zex_app::spawn_core(agent, cfg.all_providers.clone(), cfg.provider_name.clone());
     let cmd_tx = handles.cmd_tx.clone();
