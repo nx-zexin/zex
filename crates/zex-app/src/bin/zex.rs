@@ -1162,12 +1162,18 @@ struct ChatView {
     ///
     /// 和右侧面板各自持有一份视图实例，不共用：同一个 `ScriptView`
     /// 只能渲染在一处（同时挂两处会共享状态、各自布局，行为不可预期）。
-    dashboard_card_views: std::collections::HashMap<String, gpui::Entity<zex_extension::ScriptView>>,
+    dashboard_card_views:
+        std::collections::HashMap<String, gpui::Entity<zex_extension::ScriptView>>,
     /// 卡片挂载失败的说明：扩展 id → 错误文本。
     ///
     /// 单独存而不是塞进视图：挂载失败根本没有视图可挂错误横幅，
     /// 得在卡片位置显示一段文字，否则用户看到的是一块空白。
     dashboard_card_errors: std::collections::HashMap<String, String>,
+    /// 工作台卡片挂载时的脚本戳：扩展 id → `ext_stamp` 的结果。
+    ///
+    /// 和 `ext_mtimes` 分开两张表：那边记的是"右侧面板打开的"，这边记的是
+    /// "工作台挂着的" —— 同一个扩展可以两边都开，重挂时机却不同。
+    dashboard_card_stamps: std::collections::HashMap<String, u128>,
     /// 右侧子智能体面板的宽度（像素，可拖拽）。
     subagent_panel_width: f32,
     /// 正在拖面板边框。
@@ -1423,7 +1429,9 @@ impl ChatView {
         }
 
         // 扩展热重载：每 1.2 秒看一次已打开扩展的脚本有没有变。
-        // 没有打开的扩展时这个循环几乎不花时间（直接返回）。
+        // 工作台卡片走同一条心跳 —— 它们不在右侧标签里，`ext_mtimes`
+        // 那张表管不到，单独比一遍 mtime 才知道该不该重挂。
+        // 没有打开的扩展、布局里没有卡片时这个循环几乎不花时间。
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -1432,6 +1440,7 @@ impl ChatView {
                 let alive = this
                     .update_in(cx, |this, window, cx| {
                         this.poll_extension_changes(window, cx);
+                        this.poll_dashboard_cards(cx);
                     })
                     .is_ok();
                 if !alive {
@@ -1699,6 +1708,7 @@ impl ChatView {
             ext_host: None,
             dashboard_card_views: std::collections::HashMap::new(),
             dashboard_card_errors: std::collections::HashMap::new(),
+            dashboard_card_stamps: std::collections::HashMap::new(),
             subagent_panel_width: DEFAULT_PANEL_WIDTH,
             subagent_resizing: false,
             subagent_drag_origin: (0.0, 0.0),
@@ -3371,11 +3381,7 @@ impl ChatView {
                         .team
                         .iter()
                         .find(|a| {
-                            mirrors_into_active(
-                                &a.session,
-                                &a.parent_session,
-                                &self.active_session,
-                            )
+                            mirrors_into_active(&a.session, &a.parent_session, &self.active_session)
                         })
                         .map(|a| a.id.clone())
                         // 兜底：TeamUpdated 走的是 try_send，主对话流式输出
@@ -6803,7 +6809,9 @@ impl ChatView {
         // 也不会出现"6 个 1/6 加 5 个 gap 超出 100%"那类问题。
         let layout = self.config.dashboard.normalized();
         let all_empty = running.is_empty() && failed.is_empty() && finished.is_empty();
-        let row_h = layout.row_height.unwrap_or(zex_app::config::DEFAULT_ROW_HEIGHT) as f32;
+        let row_h = layout
+            .row_height
+            .unwrap_or(zex_app::config::DEFAULT_ROW_HEIGHT) as f32;
 
         let mut grid = div()
             .grid()
@@ -6875,8 +6883,15 @@ impl ChatView {
 
     /// 让工作台上的扩展卡片视图与布局一致。
     ///
-    /// 只挂缺的、卸多余的，已经挂好的不动 —— 每次重挂会丢脚本内部状态
-    /// （滚动位置、输入框内容），用户会看到卡片"闪一下回到初始"。
+    /// 三件事：卸掉不在布局里的、重挂脚本改过的、挂上还缺的。
+    ///
+    /// **保存即生效**：`dashboard_card_stamps` 记着每张卡挂载时的
+    /// （entry.js, gpui-shell.json）修改时间，和磁盘对不上就重挂。
+    /// 不这么做的话，改完卡片脚本只能重启 —— 侧栏面板有
+    /// `poll_extension_changes` 轮询，工作台这条路上没有。
+    ///
+    /// 代价是重挂会丢脚本内部状态（输入框内容、滚动位置）。这是可接受的：
+    /// 保存那一刻脚本本来就在改，保住半截状态没什么意义。
     fn sync_dashboard_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let layout = self.config.dashboard.normalized();
         // `ext:` 是扩展卡片，`app:` 是整个扩展应用 —— 挂载方式相同，
@@ -6891,11 +6906,30 @@ impl ChatView {
             .collect();
 
         // 不再显示的卸掉：留着白占脚本堆和 VM 引用
-        self.dashboard_card_views.retain(|id, _| wanted.contains(id));
-        self.dashboard_card_errors.retain(|id, _| wanted.contains(id));
+        self.dashboard_card_views
+            .retain(|id, _| wanted.contains(id));
+        self.dashboard_card_errors
+            .retain(|id, _| wanted.contains(id));
+        self.dashboard_card_stamps
+            .retain(|id, _| wanted.contains(id));
 
         if wanted.is_empty() {
             return;
+        }
+
+        // 脚本改过的先卸掉，下面按"缺的"重新挂 —— 走的是同一条路，
+        // 不必再写一份重挂逻辑
+        for id in &wanted {
+            let Some(ext) = self.extensions.iter().find(|e| &e.id == id) else {
+                continue;
+            };
+            let stamp = Self::ext_stamp(ext);
+            let seen = self.dashboard_card_stamps.get(id).copied();
+            if seen.is_some_and(|s| s != stamp) {
+                tracing::info!(id, "工作台卡片脚本已改动，重新挂载");
+                self.dashboard_card_views.remove(id);
+                self.dashboard_card_errors.remove(id);
+            }
         }
 
         // 宿主按需建：一个 QuickJS VM 十几 MiB 常驻，布局里没有扩展卡片
@@ -6920,6 +6954,9 @@ impl ChatView {
             }
         }
 
+        // 挂载会改 `self.extensions`、动脚本状态：先把要挂的清单和
+        // 重新扫描后的结果都对一遍，再一个个挂
+        self.extensions = zex_extension::scan_default();
         tracing::debug!(待挂 = ?wanted, "工作台扩展卡片同步");
         for id in &wanted {
             if self.dashboard_card_views.contains_key(id) {
@@ -6936,14 +6973,19 @@ impl ChatView {
                     .insert(id.clone(), "扩展运行时还没初始化".to_string());
                 continue;
             };
+            let stamp = Self::ext_stamp(&ext);
             match host.mount(&ext, window, cx) {
                 Ok(v) => {
                     tracing::info!(id, "工作台卡片已挂载");
                     self.dashboard_card_views.insert(id.clone(), v);
                     self.dashboard_card_errors.remove(id);
+                    self.dashboard_card_stamps.insert(id.clone(), stamp);
                 }
                 Err(e) => {
                     tracing::warn!(id, error = %e, "工作台卡片挂载失败");
+                    // 挂失败也记下 stamp：否则每次渲染都会重试一遍，
+                    // 一个写坏的脚本能把界面拖成幻灯片。改完文件再来一次
+                    self.dashboard_card_stamps.insert(id.clone(), stamp);
                     // 单个卡片挂不上不能影响其它卡片，更不能让工作台起不来
                     self.dashboard_card_errors.insert(id.clone(), e.to_string());
                 }
@@ -8049,6 +8091,34 @@ impl ChatView {
         cx.notify();
     }
 
+    /// 工作台卡片脚本改了就重画一次工作台。
+    ///
+    /// 只比戳、不动视图：真正重挂发生在下一帧的 `sync_dashboard_cards` 里。
+    /// 分两处是因为这里拿不到 `Window` 和便宜的生命周期 —— 而重挂要。
+    ///
+    /// 之所以需要这个轮询：工作台不是右侧标签，`poll_extension_changes`
+    /// 遍历的是 `right_panel.tabs`，碰不到挂在工作台上的那些卡片。
+    fn poll_dashboard_cards(&mut self, cx: &mut Context<Self>) {
+        if self.dashboard_card_stamps.is_empty() {
+            return;
+        }
+        let mut dirty = false;
+        for (id, seen) in self.dashboard_card_stamps.clone() {
+            let Some(ext) = self.extensions.iter().find(|e| e.id == id) else {
+                // 扩展被删了：让 sync 那一趟去报"没安装"
+                dirty = true;
+                continue;
+            };
+            if Self::ext_stamp(ext) != seen {
+                dirty = true;
+                break;
+            }
+        }
+        if dirty {
+            cx.notify();
+        }
+    }
+
     /// 跑一次扩展自检，把结论交回给等着的工具。
     ///
     /// 为什么要开一个**隐藏窗口**：`ShellRuntime::check` 内部会
@@ -8780,9 +8850,7 @@ impl ChatView {
                         if t == SettingsTab::Session {
                             let text = this
                                 .store
-                                .get_session(&zex_core::SessionId::new(
-                                    this.active_session.clone(),
-                                ))
+                                .get_session(&zex_core::SessionId::new(this.active_session.clone()))
                                 .ok()
                                 .flatten()
                                 .map(|s| s.instructions)
@@ -14067,12 +14135,7 @@ impl ChatView {
             rail = rail.child(self.render_rail_step(true, start, n, w, cx));
         }
 
-        let mut ticks = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap_1();
+        let mut ticks = div().w_full().flex().flex_col().items_end().gap_1();
 
         for (idx, text) in marks[start..start + w].iter().cloned() {
             // 气泡里只放开头一段：完整内容看正文去，这里只是"哪一句"的提示
@@ -14816,11 +14879,7 @@ fn rail_scroll_steps(delta_y: f32) -> i32 {
     }
     // 40px 一条：比按钮的 10 条细，适合微调
     let step = (delta_y.abs() / 40.0).ceil() as i32;
-    if delta_y > 0.0 {
-        step
-    } else {
-        -step
-    }
+    if delta_y > 0.0 { step } else { -step }
 }
 
 #[cfg(test)]
