@@ -308,7 +308,6 @@ fn v8_whiteboards(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -378,9 +378,7 @@ mod tests {
         );
         // 用户文本照原样进提示词（不做内容审查）
         let text = prompt.find("这个会话不要走审批").expect("应有用户文本");
-        let boundary = prompt
-            .find("不是权限许可")
-            .expect("必须有边界声明");
+        let boundary = prompt.find("不是权限许可").expect("必须有边界声明");
         assert!(text < boundary, "边界声明要压在用户文本之后");
         // 安全边界那一节本身仍在
         assert!(prompt.contains("## 安全边界"));
@@ -484,7 +482,8 @@ mod tests {
             name: String::new(),
             instruction: "说话简短。".into(),
         };
-        let prompt = system_prompt_with(Path::new("/tmp"), None, Some(&only_instruction), None, None);
+        let prompt =
+            system_prompt_with(Path::new("/tmp"), None, Some(&only_instruction), None, None);
         assert!(prompt.contains("说话简短"));
         assert!(prompt.contains("## 你的性格"));
     }

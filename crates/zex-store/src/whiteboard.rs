@@ -18,7 +18,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use zex_core::{Error, Result};
 
-use crate::{now, Store};
+use crate::{Store, now};
 
 /// 一块白板。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,7 +267,10 @@ mod tests {
 
         let second = s.open_board("ses_a").unwrap();
         assert_ne!(first.id, second.id, "应当是新的一块");
-        assert!(s.notes(&second.id, None).unwrap().is_empty(), "新白板应当为空");
+        assert!(
+            s.notes(&second.id, None).unwrap().is_empty(),
+            "新白板应当为空"
+        );
         // 旧白板的内容没丢，还能回溯
         assert_eq!(s.notes(&first.id, None).unwrap().len(), 1);
     }

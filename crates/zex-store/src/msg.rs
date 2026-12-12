@@ -407,7 +407,11 @@ mod externalize_tests {
         let Some(Part::Image(img)) = content.get(1) else {
             panic!("图片还在");
         };
-        assert!(BlobStore::is_ref(&img.blob_id), "应换成引用，实际 {}", img.blob_id);
+        assert!(
+            BlobStore::is_ref(&img.blob_id),
+            "应换成引用，实际 {}",
+            img.blob_id
+        );
         assert_eq!(
             store.blobs().get(&img.blob_id).expect("取").as_deref(),
             Some(&b"abc"[..]),
@@ -430,7 +434,11 @@ mod externalize_tests {
         };
         store.append_message(&sid, &msg, 0).expect("写");
         assert_eq!(store.externalize_inline_images().expect("第一次"), 1);
-        assert_eq!(store.externalize_inline_images().expect("第二次"), 0, "幂等");
+        assert_eq!(
+            store.externalize_inline_images().expect("第二次"),
+            0,
+            "幂等"
+        );
     }
 
     /// 解不开的 base64 原样留着，别把消息弄坏。

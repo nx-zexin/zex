@@ -23,19 +23,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_shell::gpui::{
-    AnyElement, Background, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder,
-    ParentElement, Pixels, Point, RenderImage, Styled, Window, canvas, div, linear_color_stop, linear_gradient, point,
-    px, rgb, rgba, size,
+    AnyElement, Background, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, ParentElement,
+    PathBuilder, Pixels, Point, RenderImage, Styled, Window, canvas, div, linear_color_stop,
+    linear_gradient, point, px, rgb, rgba, size,
 };
-use image::Frame;
-use smallvec::SmallVec;
 use gpui_shell::{
-    COMPONENT_REGISTRY_API_VERSION, ArgumentDescriptor, ArgumentSchema, ComponentArgument,
+    ArgumentDescriptor, ArgumentSchema, COMPONENT_REGISTRY_API_VERSION, ComponentArgument,
     ComponentDescriptor, ComponentMaterializer, ComponentPayload, ComponentRegistry,
     ConstructorDescriptor, FrozenComponentRegistry, MaterializeRequest, MethodDescriptor,
     RegistryError,
 };
+use image::Frame;
 use serde_json::Value;
+use smallvec::SmallVec;
 
 /// 脚本 import 这个模块拿到组件。
 pub const MODULE: &str = "zex.canvas";
@@ -55,9 +55,11 @@ pub fn registry() -> Result<FrozenComponentRegistry, RegistryError> {
             .with_documentation(
                 "一块可以自由绘制的画布。用 `Canvas()` 建，`.ops(json)` 交给它指令。",
             )
-            .with_constructors(vec![ConstructorDescriptor::new("Canvas", Vec::new(), |_| {
-                Ok(ComponentPayload::new(()))
-            })])
+            .with_constructors(vec![ConstructorDescriptor::new(
+                "Canvas",
+                Vec::new(),
+                |_| Ok(ComponentPayload::new(())),
+            )])
             .with_methods(vec![
                 number_method("width"),
                 number_method("height"),
@@ -237,12 +239,7 @@ fn paint(
             "rect" if num(op, "rotate") != 0.0 => {
                 // 旋转过的矩形不是轴对齐的，画不成 quad，改成四条边的路径
                 let (x, y, w, h) = (num(op, "x"), num(op, "y"), num(op, "w"), num(op, "h"));
-                let corners = [
-                    (x, y),
-                    (x + w, y),
-                    (x + w, y + h),
-                    (x, y + h),
-                ];
+                let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
                 let mut builder = if fill_color_of(op).is_some() {
                     PathBuilder::fill()
                 } else {
@@ -377,7 +374,11 @@ fn paint(
                 for step in 0..=steps {
                     let ratio = step as f32 / steps as f32;
                     let angle = (from + (to - from) * ratio).to_radians();
-                    let point = at(bounds, cx0 + radius * angle.cos(), cy0 + radius * angle.sin());
+                    let point = at(
+                        bounds,
+                        cx0 + radius * angle.cos(),
+                        cy0 + radius * angle.sin(),
+                    );
                     if step == 0 {
                         builder.move_to(point);
                     } else {
@@ -478,8 +479,18 @@ fn background_of(op: &Value) -> Option<Background> {
                 ),
                 (_, _, Some(stops)) => {
                     let list = stops.as_array()?;
-                    let first = list.first()?.as_array()?.first()?.as_str().and_then(parse_hex)?;
-                    let last = list.last()?.as_array()?.first()?.as_str().and_then(parse_hex)?;
+                    let first = list
+                        .first()?
+                        .as_array()?
+                        .first()?
+                        .as_str()
+                        .and_then(parse_hex)?;
+                    let last = list
+                        .last()?
+                        .as_array()?
+                        .first()?
+                        .as_str()
+                        .and_then(parse_hex)?;
                     (first, last)
                 }
                 _ => return None,
@@ -532,12 +543,10 @@ fn trace_path(builder: &mut PathBuilder, d: &str, bounds: Bounds<Pixels>, op: &V
                 }
             }
             'Q' => {
-                if let (Some(cx), Some(cy), Some(x), Some(y)) = (it.next(), it.next(), it.next(), it.next())
+                if let (Some(cx), Some(cy), Some(x), Some(y)) =
+                    (it.next(), it.next(), it.next(), it.next())
                 {
-                    builder.curve_to(
-                        spun_at(bounds, op, x, y),
-                        spun_at(bounds, op, cx, cy),
-                    );
+                    builder.curve_to(spun_at(bounds, op, x, y), spun_at(bounds, op, cx, cy));
                 }
             }
             'C' => {

@@ -354,7 +354,10 @@ mod tests {
         let b = s.create_session("B", "m", "/tmp").unwrap();
         s.set_session_instructions(&a.id, "A 的预设").unwrap();
 
-        assert_eq!(s.get_session(&a.id).unwrap().unwrap().instructions, "A 的预设");
+        assert_eq!(
+            s.get_session(&a.id).unwrap().unwrap().instructions,
+            "A 的预设"
+        );
         assert_eq!(s.get_session(&b.id).unwrap().unwrap().instructions, "");
     }
 

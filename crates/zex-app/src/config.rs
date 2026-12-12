@@ -1800,8 +1800,18 @@ mod tests {
     fn normalized_drops_unknown_cards() {
         let layout = DashboardLayout {
             cards: vec![
-                CardSlot { id: "legacy-thing".into(), visible: true, limit: None, width: None },
-                CardSlot { id: "done".into(), visible: true, limit: None, width: None },
+                CardSlot {
+                    id: "legacy-thing".into(),
+                    visible: true,
+                    limit: None,
+                    width: None,
+                },
+                CardSlot {
+                    id: "done".into(),
+                    visible: true,
+                    limit: None,
+                    width: None,
+                },
             ],
             row_height: None,
         };
@@ -1818,13 +1828,26 @@ mod tests {
     fn normalized_keeps_extension_cards() {
         let layout = DashboardLayout {
             cards: vec![
-                CardSlot { id: "ext:weather".into(), visible: true, limit: None, width: None },
-                CardSlot { id: "composer".into(), visible: true, limit: None, width: None },
+                CardSlot {
+                    id: "ext:weather".into(),
+                    visible: true,
+                    limit: None,
+                    width: None,
+                },
+                CardSlot {
+                    id: "composer".into(),
+                    visible: true,
+                    limit: None,
+                    width: None,
+                },
             ],
             row_height: None,
         };
         let n = layout.normalized();
-        assert!(n.cards.iter().any(|c| c.id == "ext:weather"), "扩展卡片要保留");
+        assert!(
+            n.cards.iter().any(|c| c.id == "ext:weather"),
+            "扩展卡片要保留"
+        );
         assert_eq!(n.cards[0].id, "ext:weather", "顺序也不能变");
         assert_eq!(n.cards.len(), 6, "内置 5 张 + 扩展 1 张");
     }
@@ -1841,11 +1864,19 @@ mod tests {
             limit: None,
             width,
         };
-        assert_eq!(slot("composer", None).columns(), GRID_COLUMNS, "内置默认整行");
+        assert_eq!(
+            slot("composer", None).columns(),
+            GRID_COLUMNS,
+            "内置默认整行"
+        );
         assert_eq!(slot("ext:weather", None).columns(), 3, "扩展默认半行");
         assert_eq!(slot("ext:weather", Some(1)).columns(), 1);
         assert_eq!(slot("ext:weather", Some(6)).columns(), 6);
-        assert_eq!(slot("ext:weather", Some(9)).columns(), GRID_COLUMNS, "越界夹到上界");
+        assert_eq!(
+            slot("ext:weather", Some(9)).columns(),
+            GRID_COLUMNS,
+            "越界夹到上界"
+        );
         assert_eq!(slot("ext:weather", Some(0)).columns(), 1, "0 列夹到 1");
     }
 

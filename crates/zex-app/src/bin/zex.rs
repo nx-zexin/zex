@@ -3664,12 +3664,7 @@ impl ChatView {
                 // 不搬的话它会跟着切到新会话 —— 在 A 打了一半的话出现在
                 // B 里，接着发出去就是串台。
                 let typed = self.input.read(cx).value().to_string();
-                let draft = carry_draft(
-                    &mut self.drafts,
-                    &self.active_session,
-                    &session,
-                    &typed,
-                );
+                let draft = carry_draft(&mut self.drafts, &self.active_session, &session, &typed);
                 self.input
                     .update(cx, |st, cx| st.set_value(draft, window, cx));
                 // 整体替换而不是追加：切换会话是"换一个世界"，
@@ -16410,7 +16405,10 @@ mod drafts {
         let mut drafts = HashMap::new();
         let shown = carry_draft(&mut drafts, "ses_a", "ses_b", "在 A 打了一半的话");
         assert_eq!(shown, "", "B 的输入框应当是空的");
-        assert_eq!(drafts.get("ses_a").map(String::as_str), Some("在 A 打了一半的话"));
+        assert_eq!(
+            drafts.get("ses_a").map(String::as_str),
+            Some("在 A 打了一半的话")
+        );
     }
 
     /// 切回自己的会话，草稿要还原。

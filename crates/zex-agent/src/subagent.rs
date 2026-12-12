@@ -792,8 +792,14 @@ mod tests {
         let other = SessionId::generate();
         {
             let mut map = reg.agents.lock().unwrap();
-            map.insert("mine-1".into(), entry("mine-1", &mine, SubAgentStatus::Completed));
-            map.insert("other-1".into(), entry("other-1", &other, SubAgentStatus::Completed));
+            map.insert(
+                "mine-1".into(),
+                entry("mine-1", &mine, SubAgentStatus::Completed),
+            );
+            map.insert(
+                "other-1".into(),
+                entry("other-1", &other, SubAgentStatus::Completed),
+            );
         }
         let list = reg.snapshot_of(&mine);
         assert_eq!(list.len(), 1, "别的会话的 agent 不该出现");
@@ -830,7 +836,10 @@ mod tests {
             let mut old = entry("old-1", &mine, SubAgentStatus::Completed);
             old.spawned_here = false; // restore() 捞回来的
             map.insert("old-1".into(), old);
-            map.insert("new-1".into(), entry("new-1", &mine, SubAgentStatus::Completed));
+            map.insert(
+                "new-1".into(),
+                entry("new-1", &mine, SubAgentStatus::Completed),
+            );
         }
         // 团队名单里历史成员还在：能点开看、能追问
         assert_eq!(reg.snapshot_of(&mine).len(), 2, "历史成员不该从名单消失");
@@ -931,7 +940,10 @@ mod tests {
         let other = SessionId::generate();
         {
             let mut map = reg.agents.lock().unwrap();
-            map.insert("foreign".into(), entry("foreign", &other, SubAgentStatus::Running));
+            map.insert(
+                "foreign".into(),
+                entry("foreign", &other, SubAgentStatus::Running),
+            );
         }
         let tool = WaitForAgents {
             registry: reg.clone(),
@@ -950,7 +962,11 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "不该为别的会话的 agent 干等到超时"
         );
-        assert!(out.content.contains("没有新的子智能体结果"), "{}", out.content);
+        assert!(
+            out.content.contains("没有新的子智能体结果"),
+            "{}",
+            out.content
+        );
     }
 
     /// `wait_for_agents` 只报本会话的结果，别的会话一个字都不带。
@@ -961,15 +977,23 @@ mod tests {
         let other = SessionId::generate();
         {
             let mut map = reg.agents.lock().unwrap();
-            map.insert("mine-1".into(), entry("mine-1", &mine, SubAgentStatus::Completed));
-            map.insert("foreign".into(), entry("foreign", &other, SubAgentStatus::Completed));
+            map.insert(
+                "mine-1".into(),
+                entry("mine-1", &mine, SubAgentStatus::Completed),
+            );
+            map.insert(
+                "foreign".into(),
+                entry("foreign", &other, SubAgentStatus::Completed),
+            );
         }
         let tool = WaitForAgents {
             registry: reg.clone(),
         };
         let out = tool
             .call(
-                &Ctx { session: mine.clone() },
+                &Ctx {
+                    session: mine.clone(),
+                },
                 WaitArgs {
                     timeout_seconds: Some(1),
                 },
@@ -977,7 +1001,11 @@ mod tests {
             .await
             .unwrap();
         assert!(out.content.contains("mine-1"), "{}", out.content);
-        assert!(!out.content.contains("foreign"), "别的会话不该出现: {}", out.content);
+        assert!(
+            !out.content.contains("foreign"),
+            "别的会话不该出现: {}",
+            out.content
+        );
 
         // 再等一次：已经交代过的结果不再重复返回
         let again = tool

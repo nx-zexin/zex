@@ -269,7 +269,8 @@ mod tests {
     /// 新的一条另起一行，不跟旧的粘成一坨。
     #[test]
     fn entries_are_joined_by_newline() {
-        let (merged, changed) = UpdateUserProfile::merge("偏好 Rust\n", "回复要简洁", false).unwrap();
+        let (merged, changed) =
+            UpdateUserProfile::merge("偏好 Rust\n", "回复要简洁", false).unwrap();
         assert!(changed);
         assert_eq!(merged, "偏好 Rust\n回复要简洁");
     }

@@ -138,17 +138,15 @@ impl Tool for Whiteboard {
                 ));
                 Ok(ToolOutput::ok(out))
             }
-            BoardAction::Close => {
-                match self.store.close_board(&session)? {
-                    Some(board) => {
-                        let n = self.store.notes(&board.id, None)?.len();
-                        Ok(ToolOutput::ok(format!(
-                            "白板已关闭（{n} 条）。下次需要时会自动开一块新的。"
-                        )))
-                    }
-                    None => Ok(ToolOutput::ok("当前没有开着的白板。")),
+            BoardAction::Close => match self.store.close_board(&session)? {
+                Some(board) => {
+                    let n = self.store.notes(&board.id, None)?.len();
+                    Ok(ToolOutput::ok(format!(
+                        "白板已关闭（{n} 条）。下次需要时会自动开一块新的。"
+                    )))
                 }
-            }
+                None => Ok(ToolOutput::ok("当前没有开着的白板。")),
+            },
         }
     }
 }
@@ -162,7 +160,11 @@ fn default_author(cx: &dyn ToolCtx) -> String {
     if cx.board_session().as_str() == session {
         return "parent".to_string();
     }
-    let tail: String = session.chars().rev().take(6).collect::<Vec<_>>()
+    let tail: String = session
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
         .into_iter()
         .rev()
         .collect();
@@ -197,10 +199,7 @@ mod tests {
 
     fn board() -> (Whiteboard, SessionId) {
         let store = Store::in_memory().expect("内存库");
-        (
-            Whiteboard { store },
-            SessionId::from("ses_root"),
-        )
+        (Whiteboard { store }, SessionId::from("ses_root"))
     }
 
     fn root_ctx(session: &SessionId) -> Ctx {

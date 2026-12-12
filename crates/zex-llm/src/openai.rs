@@ -412,10 +412,8 @@ mod tests {
     /// 合法 JSON"，用户于是去改工具调用，而真正该做的是等一会儿再说。
     #[test]
     fn in_stream_error_is_surfaced() {
-        let err = parse_chunk(
-            r#"{"error":{"message":"rate limit exceeded","code":"rate_limit"}}"#,
-        )
-        .unwrap_err();
+        let err = parse_chunk(r#"{"error":{"message":"rate limit exceeded","code":"rate_limit"}}"#)
+            .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("rate limit exceeded"), "{msg}");
         assert!(msg.contains("rate_limit"), "{msg}");

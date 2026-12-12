@@ -486,7 +486,12 @@ mod tests {
     #[test]
     fn card_absent_by_default() {
         let root = temp_root("nocd");
-        write_ext(&root, "plain", r#"{"id":"plain","name":"普通应用"}"#, "export default{}");
+        write_ext(
+            &root,
+            "plain",
+            r#"{"id":"plain","name":"普通应用"}"#,
+            "export default{}",
+        );
         let list = scan(&root);
         assert_eq!(list.len(), 1);
         assert!(list[0].card.is_none());
@@ -496,7 +501,12 @@ mod tests {
     #[test]
     fn card_declaration_is_read() {
         let root = temp_root("cd");
-        write_ext(&root, "wx", r#"{"id":"wx","name":"天气"}"#, "export default{}");
+        write_ext(
+            &root,
+            "wx",
+            r#"{"id":"wx","name":"天气"}"#,
+            "export default{}",
+        );
         std::fs::write(
             root.join("wx").join(CARD),
             r#"{"title":"今日天气","height":180}"#,
@@ -512,7 +522,12 @@ mod tests {
     #[test]
     fn card_without_title_falls_back_to_name() {
         let root = temp_root("cdname");
-        write_ext(&root, "clk", r#"{"id":"clk","name":"时钟"}"#, "export default{}");
+        write_ext(
+            &root,
+            "clk",
+            r#"{"id":"clk","name":"时钟"}"#,
+            "export default{}",
+        );
         std::fs::write(root.join("clk").join(CARD), "{}").unwrap();
         let list = scan(&root);
         let card = list[0].card.as_ref().expect("空对象也算声明");
@@ -526,7 +541,12 @@ mod tests {
     #[test]
     fn header_defaults_to_visible() {
         let root = temp_root("cdhdr1");
-        write_ext(&root, "h1", r#"{"id":"h1","name":"甲"}"#, "export default{}");
+        write_ext(
+            &root,
+            "h1",
+            r#"{"id":"h1","name":"甲"}"#,
+            "export default{}",
+        );
         std::fs::write(root.join("h1").join(CARD), r#"{"title":"甲"}"#).unwrap();
         let list = scan(&root);
         assert!(list[0].card.as_ref().unwrap().header, "缺省应显示标题栏");
@@ -536,8 +556,17 @@ mod tests {
     #[test]
     fn header_can_be_hidden() {
         let root = temp_root("cdhdr2");
-        write_ext(&root, "h2", r#"{"id":"h2","name":"乙"}"#, "export default{}");
-        std::fs::write(root.join("h2").join(CARD), r#"{"title":"乙","header":false}"#).unwrap();
+        write_ext(
+            &root,
+            "h2",
+            r#"{"id":"h2","name":"乙"}"#,
+            "export default{}",
+        );
+        std::fs::write(
+            root.join("h2").join(CARD),
+            r#"{"title":"乙","header":false}"#,
+        )
+        .unwrap();
         let list = scan(&root);
         assert!(!list[0].card.as_ref().unwrap().header, "应隐藏标题栏");
     }
@@ -546,7 +575,12 @@ mod tests {
     #[test]
     fn broken_card_file_does_not_break_extension() {
         let root = temp_root("cdbad");
-        write_ext(&root, "bad", r#"{"id":"bad","name":"坏卡"}"#, "export default{}");
+        write_ext(
+            &root,
+            "bad",
+            r#"{"id":"bad","name":"坏卡"}"#,
+            "export default{}",
+        );
         std::fs::write(root.join("bad").join(CARD), "{ this is not json").unwrap();
         let list = scan(&root);
         assert_eq!(list.len(), 1, "应用本身要还在");

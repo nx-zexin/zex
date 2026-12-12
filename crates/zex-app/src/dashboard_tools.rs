@@ -24,7 +24,11 @@ use zex_core::{CoreEvent, Error, Result, Risk};
 /// 说明要写"什么时候会出现"，而不是"它长什么样"：模型需要判断的是
 /// 「用户说的那块是不是它」，外观描述帮不上忙。
 pub const BUILTIN_CARDS: &[(&str, &str, &str)] = &[
-    ("composer", "新任务输入框", "派活用的输入框，工作台最常用的入口"),
+    (
+        "composer",
+        "新任务输入框",
+        "派活用的输入框，工作台最常用的入口",
+    ),
     (
         "failed",
         "需要处理",
@@ -35,16 +39,8 @@ pub const BUILTIN_CARDS: &[(&str, &str, &str)] = &[
         "正在执行",
         "正在跑和排队中的任务。没有时整块不出现",
     ),
-    (
-        "done",
-        "最近完成",
-        "已完成/已取消的任务，默认最多 8 条",
-    ),
-    (
-        "tips",
-        "使用提示",
-        "三句示例引导，只在一条任务都没有时出现",
-    ),
+    ("done", "最近完成", "已完成/已取消的任务，默认最多 8 条"),
+    ("tips", "使用提示", "三句示例引导，只在一条任务都没有时出现"),
 ];
 
 /// `update_dashboard_layout` 的参数。
@@ -101,7 +97,10 @@ impl UpdateDashboardLayout {
     ///
     /// 抽成纯函数是为了能测：真正写盘那一步会碰用户的 `config.json`，
     /// 测试里不能干那种事。
-    pub fn build(args: &UpdateArgs, known: &[(String, String, String)]) -> Result<crate::config::DashboardLayout> {
+    pub fn build(
+        args: &UpdateArgs,
+        known: &[(String, String, String)],
+    ) -> Result<crate::config::DashboardLayout> {
         if args.reset {
             return Ok(crate::config::DashboardLayout::default());
         }
@@ -130,20 +129,15 @@ impl UpdateDashboardLayout {
         if let Some(bad) = args.cards.iter().find(|c| !ids.contains(&c.id.as_str())) {
             return Err(Error::BadArgs {
                 tool: UpdateDashboardLayout::NAME.into(),
-                message: format!(
-                    "没有叫 `{}` 的卡片。可用的有：{}",
-                    bad.id,
-                    ids.join("、")
-                ),
+                message: format!("没有叫 `{}` 的卡片。可用的有：{}", bad.id, ids.join("、")),
             });
         }
 
         // 宽度写错（0、9）不能静默夹掉：模型会以为设成了 9 列
-        if let Some(bad) = args
-            .cards
-            .iter()
-            .find(|c| c.width.is_some_and(|w| !(1..=crate::config::GRID_COLUMNS).contains(&w)))
-        {
+        if let Some(bad) = args.cards.iter().find(|c| {
+            c.width
+                .is_some_and(|w| !(1..=crate::config::GRID_COLUMNS).contains(&w))
+        }) {
             return Err(Error::BadArgs {
                 tool: UpdateDashboardLayout::NAME.into(),
                 message: format!(
@@ -204,7 +198,10 @@ impl UpdateDashboardLayout {
     /// 把布局渲染成给模型看的文本。
     ///
     /// 模型看不见界面，只能靠这段文字判断自己改成了什么样。
-    fn describe(layout: &crate::config::DashboardLayout, known: &[(String, String, String)]) -> String {
+    fn describe(
+        layout: &crate::config::DashboardLayout,
+        known: &[(String, String, String)],
+    ) -> String {
         let mut out = String::from("当前工作台布局（从上到下）：\n");
         for (i, slot) in layout.cards.iter().enumerate() {
             let (name, about) = known
@@ -311,9 +308,9 @@ mod tests {
     fn empty_cards_is_rejected() {
         let err = UpdateDashboardLayout::build(
             &UpdateArgs {
-            cards: vec![],
-            reset: false,
-            row_height: None,
+                cards: vec![],
+                reset: false,
+                row_height: None,
             },
             &builtin(),
         )
@@ -326,9 +323,9 @@ mod tests {
     fn unknown_id_is_rejected_with_hint() {
         let err = UpdateDashboardLayout::build(
             &UpdateArgs {
-            cards: vec![arg("weather", true, None)],
-            reset: false,
-            row_height: None,
+                cards: vec![arg("weather", true, None)],
+                reset: false,
+                row_height: None,
             },
             &builtin(),
         )
@@ -343,9 +340,9 @@ mod tests {
     fn duplicate_id_is_rejected() {
         let err = UpdateDashboardLayout::build(
             &UpdateArgs {
-            cards: vec![arg("done", true, None), arg("done", false, None)],
-            reset: false,
-            row_height: None,
+                cards: vec![arg("done", true, None), arg("done", false, None)],
+                reset: false,
+                row_height: None,
             },
             &builtin(),
         )
@@ -358,9 +355,9 @@ mod tests {
     fn partial_list_is_completed() {
         let layout = UpdateDashboardLayout::build(
             &UpdateArgs {
-            cards: vec![arg("done", true, Some(3)), arg("composer", true, None)],
-            reset: false,
-            row_height: None,
+                cards: vec![arg("done", true, Some(3)), arg("composer", true, None)],
+                reset: false,
+                row_height: None,
             },
             &builtin(),
         )
@@ -375,9 +372,9 @@ mod tests {
     fn reset_wins_over_cards() {
         let layout = UpdateDashboardLayout::build(
             &UpdateArgs {
-            cards: vec![arg("done", false, None)],
-            reset: true,
-            row_height: None,
+                cards: vec![arg("done", false, None)],
+                reset: true,
+                row_height: None,
             },
             &builtin(),
         )
@@ -391,14 +388,14 @@ mod tests {
     fn hidden_card_stays_hidden() {
         let layout = UpdateDashboardLayout::build(
             &UpdateArgs {
-            cards: (0..5)
-                .map(|i| {
-                    let id = BUILTIN_CARDS[i].0;
-                    arg(id, id != "tips", None)
-                })
-                .collect(),
-            reset: false,
-            row_height: None,
+                cards: (0..5)
+                    .map(|i| {
+                        let id = BUILTIN_CARDS[i].0;
+                        arg(id, id != "tips", None)
+                    })
+                    .collect(),
+                reset: false,
+                row_height: None,
             },
             &builtin(),
         )
@@ -417,7 +414,7 @@ mod tests {
             &UpdateArgs {
                 cards: vec![arg("ext:weather", true, None), arg("composer", true, None)],
                 reset: false,
-            row_height: None,
+                row_height: None,
             },
             &known,
         )

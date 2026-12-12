@@ -11,8 +11,8 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 #![warn(missing_docs)]
 
-pub mod board;
 pub mod approval;
+pub mod board;
 pub mod compress;
 pub mod context;
 pub mod prompt;
@@ -1168,69 +1168,69 @@ impl Agent {
     }
 
     /// 把历史里的图片引用展开成 base64，供发给模型。
-///
-/// 库里存的是 `blob:<sha256>`（图片本体在数据库同级的 `blobs/` 下），
-/// 而接口要的是图片数据本身。只在构造请求时展开，`req` 用完就随它
-/// 一起释放 —— 展开结果不写回 `history`，否则内存里又躺一份 14 MB 的 base64，
-/// 那正是这次要消灭的东西。
-///
-/// 展开失败的图片直接从这一轮请求里去掉，而不是把 `blob:xxx` 当成 base64
-/// 发出去：后者会被接口判成坏数据、拒掉**整个请求**，用户看到的是
-/// 「模型报错了」，而真正的原因只是某张图没了。
-fn hydrate_images(messages: &[Message], blobs: &zex_store::blob::BlobStore) -> Vec<Message> {
-    use zex_core::message::{ImageRef, Part};
-    use zex_store::blob::BlobStore;
+    ///
+    /// 库里存的是 `blob:<sha256>`（图片本体在数据库同级的 `blobs/` 下），
+    /// 而接口要的是图片数据本身。只在构造请求时展开，`req` 用完就随它
+    /// 一起释放 —— 展开结果不写回 `history`，否则内存里又躺一份 14 MB 的 base64，
+    /// 那正是这次要消灭的东西。
+    ///
+    /// 展开失败的图片直接从这一轮请求里去掉，而不是把 `blob:xxx` 当成 base64
+    /// 发出去：后者会被接口判成坏数据、拒掉**整个请求**，用户看到的是
+    /// 「模型报错了」，而真正的原因只是某张图没了。
+    fn hydrate_images(messages: &[Message], blobs: &zex_store::blob::BlobStore) -> Vec<Message> {
+        use zex_core::message::{ImageRef, Part};
+        use zex_store::blob::BlobStore;
 
-    messages
-        .iter()
-        .map(|m| match m {
-            Message::User { content } => {
-                // 没有引用就原样带走，避免无谓地重建内容
-                let has_ref = content
-                    .iter()
-                    .any(|p| matches!(p, Part::Image(img) if BlobStore::is_ref(&img.blob_id)));
-                if !has_ref {
-                    return m.clone();
-                }
-                let content = content
-                    .iter()
-                    .filter_map(|p| match p {
-                        Part::Image(img) if BlobStore::is_ref(&img.blob_id) => {
-                            match blobs.get_base64(&img.blob_id) {
-                                Ok(Some(b64)) => Some(Part::Image(ImageRef {
-                                    media_type: img.media_type.clone(),
-                                    blob_id: b64,
-                                })),
-                                Ok(None) => {
-                                    tracing::warn!(
-                                        target: "zex::image",
-                                        blob = %img.blob_id,
-                                        "图片文件不见了，这一轮跳过它"
-                                    );
-                                    None
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        target: "zex::image",
-                                        error = %e,
-                                        blob = %img.blob_id,
-                                        "读图片失败，这一轮跳过它"
-                                    );
-                                    None
+        messages
+            .iter()
+            .map(|m| match m {
+                Message::User { content } => {
+                    // 没有引用就原样带走，避免无谓地重建内容
+                    let has_ref = content
+                        .iter()
+                        .any(|p| matches!(p, Part::Image(img) if BlobStore::is_ref(&img.blob_id)));
+                    if !has_ref {
+                        return m.clone();
+                    }
+                    let content = content
+                        .iter()
+                        .filter_map(|p| match p {
+                            Part::Image(img) if BlobStore::is_ref(&img.blob_id) => {
+                                match blobs.get_base64(&img.blob_id) {
+                                    Ok(Some(b64)) => Some(Part::Image(ImageRef {
+                                        media_type: img.media_type.clone(),
+                                        blob_id: b64,
+                                    })),
+                                    Ok(None) => {
+                                        tracing::warn!(
+                                            target: "zex::image",
+                                            blob = %img.blob_id,
+                                            "图片文件不见了，这一轮跳过它"
+                                        );
+                                        None
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            target: "zex::image",
+                                            error = %e,
+                                            blob = %img.blob_id,
+                                            "读图片失败，这一轮跳过它"
+                                        );
+                                        None
+                                    }
                                 }
                             }
-                        }
-                        other => Some(other.clone()),
-                    })
-                    .collect();
-                Message::User { content }
-            }
-            other => other.clone(),
-        })
-        .collect()
-}
+                            other => Some(other.clone()),
+                        })
+                        .collect();
+                    Message::User { content }
+                }
+                other => other.clone(),
+            })
+            .collect()
+    }
 
-/// 发起一次流式请求，把增量推成事件，返回聚合结果。
+    /// 发起一次流式请求，把增量推成事件，返回聚合结果。
     async fn stream_once(
         &self,
         req: ChatRequest,
@@ -1781,7 +1781,11 @@ mod tests {
     fn board_session_follows_parent() {
         let store = Store::in_memory().unwrap();
         let agent = Agent::new(test_cfg(), vec![], store.clone()).unwrap();
-        assert_eq!(agent.board_session(), &agent.session, "根 agent 用自己的会话");
+        assert_eq!(
+            agent.board_session(),
+            &agent.session,
+            "根 agent 用自己的会话"
+        );
 
         let parent = agent.session.clone();
         let child = Agent::new(test_cfg(), vec![], store)
@@ -1801,7 +1805,9 @@ mod tests {
         let session = agent.session.as_str().to_string();
 
         let first = store.open_board(&session).unwrap();
-        store.post_note(&first.id, "parent", "这一轮的结论").unwrap();
+        store
+            .post_note(&first.id, "parent", "这一轮的结论")
+            .unwrap();
 
         agent.close_board_if_root();
 
@@ -2145,7 +2151,9 @@ mod hydrate_tests {
 
         let history = vec![Message::User {
             content: vec![
-                Part::Text { text: "看图".into() },
+                Part::Text {
+                    text: "看图".into(),
+                },
                 Part::Image(ImageRef {
                     media_type: "image/png".into(),
                     blob_id: id,
@@ -2201,11 +2209,15 @@ mod hydrate_tests {
         let store = Store::in_memory().expect("建库");
         let history = vec![Message::User {
             content: vec![
-                Part::Text { text: "还留着文字".into() },
+                Part::Text {
+                    text: "还留着文字".into(),
+                },
                 Part::Image(ImageRef {
                     media_type: "image/png".into(),
                     // 造一个永远不存在的摘要
-                    blob_id: "blob:0000000000000000000000000000000000000000000000000000000000000000".into(),
+                    blob_id:
+                        "blob:0000000000000000000000000000000000000000000000000000000000000000"
+                            .into(),
                 }),
             ],
         }];
@@ -2222,7 +2234,9 @@ mod hydrate_tests {
     fn text_only_history_untouched() {
         let store = Store::in_memory().expect("建库");
         let history = vec![Message::User {
-            content: vec![Part::Text { text: "纯文字".into() }],
+            content: vec![Part::Text {
+                text: "纯文字".into(),
+            }],
         }];
         let out = Agent::hydrate_images(&history, store.blobs());
         assert_eq!(out, history);

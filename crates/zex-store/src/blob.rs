@@ -139,11 +139,7 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
             out.push((acc >> bits) as u8);
         }
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// 标准 base64 编码（带 `=` 补齐）。
@@ -249,7 +245,11 @@ mod tests {
             &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'][..],
         ] {
             let enc = base64_encode(data);
-            assert_eq!(base64_decode(&enc).as_deref(), Some(data), "往返失败: {enc}");
+            assert_eq!(
+                base64_decode(&enc).as_deref(),
+                Some(data),
+                "往返失败: {enc}"
+            );
         }
     }
 

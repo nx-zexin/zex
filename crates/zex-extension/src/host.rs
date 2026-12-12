@@ -701,15 +701,33 @@ fn zex_module(
         // 没有数据源时返回空，而不是报错：卡片按空态渲染比整块挂掉好。
         .function("hostTasks", {
             let d = data.clone();
-            move |_| Ok(json_to_host(&d.as_ref().and_then(|f| f("tasks")).unwrap_or(serde_json::Value::Array(Vec::new()))))
+            move |_| {
+                Ok(json_to_host(
+                    &d.as_ref()
+                        .and_then(|f| f("tasks"))
+                        .unwrap_or(serde_json::Value::Array(Vec::new())),
+                ))
+            }
         })
         .function("hostSessions", {
             let d = data.clone();
-            move |_| Ok(json_to_host(&d.as_ref().and_then(|f| f("sessions")).unwrap_or(serde_json::Value::Array(Vec::new()))))
+            move |_| {
+                Ok(json_to_host(
+                    &d.as_ref()
+                        .and_then(|f| f("sessions"))
+                        .unwrap_or(serde_json::Value::Array(Vec::new())),
+                ))
+            }
         })
         .function("hostUsage", {
             let d = data.clone();
-            move |_| Ok(json_to_host(&d.as_ref().and_then(|f| f("usage")).unwrap_or(serde_json::Value::Null)))
+            move |_| {
+                Ok(json_to_host(
+                    &d.as_ref()
+                        .and_then(|f| f("usage"))
+                        .unwrap_or(serde_json::Value::Null),
+                ))
+            }
         })
         .function("reply", move |_| {
             let text = match reply_map.lock() {
@@ -726,7 +744,10 @@ fn zex_module(
             let name = args.string(0)?;
             let candidate = asset_dir.join(name);
             // 只认扩展目录里的文件：`../` 这类穿越一律拒绝
-            if candidate.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            if candidate
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
                 return Err(HostError::from("asset 路径不能包含 .."));
             }
             Ok(HostValue::from(candidate.to_string_lossy().to_string()))
@@ -1189,9 +1210,11 @@ fn json_to_host(v: &serde_json::Value) -> HostValue {
         serde_json::Value::Number(n) => HostValue::Number(n.as_f64().unwrap_or(0.0)),
         serde_json::Value::String(s) => HostValue::Str(s.clone()),
         serde_json::Value::Array(a) => HostValue::Array(a.iter().map(json_to_host).collect()),
-        serde_json::Value::Object(o) => {
-            HostValue::Object(o.iter().map(|(k, v)| (k.clone(), json_to_host(v))).collect())
-        }
+        serde_json::Value::Object(o) => HostValue::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), json_to_host(v)))
+                .collect(),
+        ),
     }
 }
 

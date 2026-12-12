@@ -13,8 +13,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
-use zex_core::tool::ErasedTool;
 use zex_app::profile_tools::UpdateUserProfile;
+use zex_core::tool::ErasedTool;
 
 struct Ctx;
 
@@ -62,7 +62,10 @@ async fn profile_tool_roundtrip() {
     assert!(!dir.exists(), "起始状态不应有目录");
 
     let out = tool
-        .call_json(&Ctx, serde_json::json!({ "content": "偏好简洁回复，不要客套" }))
+        .call_json(
+            &Ctx,
+            serde_json::json!({ "content": "偏好简洁回复，不要客套" }),
+        )
         .await
         .unwrap();
     assert!(!out.is_error, "调用应成功：{}", out.content);

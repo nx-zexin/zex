@@ -588,7 +588,10 @@ mod tests {
         // 没有 Done 事件 = 流在给出结束原因之前就断了
         let err = acc.finish().unwrap_err();
         let msg = err.to_string();
-        assert!(!msg.contains("不是合法 JSON"), "不该甩锅给 JSON 语法: {msg}");
+        assert!(
+            !msg.contains("不是合法 JSON"),
+            "不该甩锅给 JSON 语法: {msg}"
+        );
         assert!(msg.contains("没接收完"), "{msg}");
         assert!(msg.contains("重发"), "得告诉用户怎么办: {msg}");
         assert!(err.is_retryable(), "断流是可重试的，不该让用户自己猜");
