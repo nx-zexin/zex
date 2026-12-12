@@ -2651,10 +2651,29 @@ impl ChatView {
         for a in &self.attachments {
             match &a.image_b64 {
                 // 空 base64 不是能发的图片，静默跳过（历史数据里也可能有）
-                Some(b64) if !b64.trim().is_empty() => images.push(zex_core::message::ImageRef {
-                    media_type: a.media_type.clone(),
-                    blob_id: b64.clone(),
-                }),
+                Some(b64) if !b64.trim().is_empty() => {
+                    // 落盘存成 `blob:<sha256>`，消息里只留这一行引用。
+                    // 直接存 base64 的话，一张 14 MB 的截图会把数据库和
+                    // 内存一起撑大（实测库被堆到 128 MB）。
+                    // 落盘失败就退回内联：宁可库大一点，不能把用户的图弄丢。
+                    let blob_id = match base64_decode(b64) {
+                        Some(bytes) => match self.store.blobs().put(&bytes) {
+                            Ok(id) => id,
+                            Err(e) => {
+                                tracing::warn!(error = %e, name = %a.name, "图片落盘失败，退回内联存储");
+                                b64.clone()
+                            }
+                        },
+                        None => {
+                            tracing::warn!(name = %a.name, "图片 base64 解不开，按原样存");
+                            b64.clone()
+                        }
+                    };
+                    images.push(zex_core::message::ImageRef {
+                        media_type: a.media_type.clone(),
+                        blob_id,
+                    });
+                }
                 Some(_) => {
                     tracing::warn!(name = %a.name, "图片附件内容为空，不发给模型");
                 }
@@ -3629,7 +3648,7 @@ impl ChatView {
                     .update(cx, |st, cx| st.set_value(draft, window, cx));
                 // 整体替换而不是追加：切换会话是"换一个世界"，
                 // 旧消息一条都不该留下。
-                self.messages = history_to_items(&history);
+                self.messages = history_to_items(&history, Some(self.store.blobs()));
                 self.active_session = session.clone();
                 self.sessions = summaries_to_items(&sessions);
                 // 模型和模式是会话自己的属性：切过去就该是它原来的样子，
@@ -6536,7 +6555,7 @@ impl ChatView {
         match self.store.load_messages(&zex_core::SessionId::new(sid)) {
             Ok(rows) => {
                 let raw: Vec<zex_core::Message> = rows.into_iter().map(|m| m.message).collect();
-                self.automation_msgs = history_to_items(&raw);
+                self.automation_msgs = history_to_items(&raw, Some(self.store.blobs()));
             }
             Err(e) => self.status = format!("读取运行记录失败：{e}"),
         }
@@ -15468,7 +15487,22 @@ fn last_assistant_text(rows: &[zex_store::msg::StoredMessage]) -> Option<String>
     })
 }
 
-fn history_to_items(msgs: &[zex_core::Message]) -> Vec<MsgItem> {
+/// 取图片的原始字节。
+///
+/// 新数据存的是 `blob:<sha256>` 引用，得去磁盘读；旧数据是内联 base64，
+/// 当年就直接存在 `blob_id` 里。两种都认，旧图才不会变成空白。
+fn image_bytes(blob_id: &str, blobs: Option<&zex_store::blob::BlobStore>) -> Option<Vec<u8>> {
+    if zex_store::blob::BlobStore::is_ref(blob_id) {
+        let store = blobs?;
+        return store.get(blob_id).ok().flatten();
+    }
+    base64_decode(blob_id)
+}
+
+fn history_to_items(
+    msgs: &[zex_core::Message],
+    blobs: Option<&zex_store::blob::BlobStore>,
+) -> Vec<MsgItem> {
     use zex_core::Message;
     let mut out = Vec::new();
     for m in msgs {
@@ -15480,7 +15514,7 @@ fn history_to_items(msgs: &[zex_core::Message]) -> Vec<MsgItem> {
                     .iter()
                     .filter_map(|p| match p {
                         zex_core::Part::Image(img) => {
-                            let bytes = base64_decode(&img.blob_id)?;
+                            let bytes = image_bytes(&img.blob_id, blobs)?;
                             Some(std::sync::Arc::new(gpui::Image {
                                 id: image_id(&bytes),
                                 format: image_format_of(&img.media_type),
@@ -15678,7 +15712,7 @@ fn load_session_items(store: &zex_store::Store, session: &str) -> Vec<MsgItem> {
     let sid = zex_core::SessionId::from(session);
     let stored = store.load_messages(&sid).unwrap_or_default();
     let msgs: Vec<zex_core::Message> = stored.into_iter().map(|s| s.message).collect();
-    history_to_items(&msgs)
+    history_to_items(&msgs, Some(store.blobs()))
 }
 
 /// 运行模式对应的图标。
@@ -15773,6 +15807,18 @@ impl AssetSource for ZexAssets {
         gpui_kit::assets::AllAssets.list(path)
     }
 }
+
+// 分配器换成 mimalloc。
+//
+// 默认的 glibc malloc 按线程绑 arena（上限 8×核数），每个 arena 记住自己的
+// 分配峰值，且很少把空闲页还回系统。这个进程有 70 多个线程，跑上一天 arena
+// 会攒到二十几个、各占几十 MB —— 实测 1.23 GB RSS 里 1.07 GB 是这么来的，
+// 而同一时刻真正在用的数据只有一两百 MB。
+//
+// mimalloc 按线程本地堆分配并**主动归还**空闲页，对这种「多线程 + 大块分配」
+// 的负载（解码一张 14 MB 的图片就是一次）尤其有效。
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
     // 两层：一层给人看的终端输出（受 RUST_LOG 控制），
@@ -15880,9 +15926,9 @@ fn launch(cfg: zex_app::config::ResolvedConfig, cx: &mut gpui::App) {
     // 模型名不变，用户可以在 config.json 里改。
     let models_by_provider = cfg.models.clone();
     let cwd_str = cwd.display().to_string();
-    let history = history_to_items(agent.history());
-    let tasks = load_tasks(agent.store());
     let store = Arc::new(agent.store().clone());
+    let history = history_to_items(agent.history(), Some(store.blobs()));
+    let tasks = load_tasks(agent.store());
     let handles = zex_app::spawn_core(agent, cfg.all_providers.clone(), cfg.provider_name.clone());
     let cmd_tx = handles.cmd_tx.clone();
     let mut event_rx = handles.event_rx;
@@ -16635,7 +16681,7 @@ mod image_display {
                 meta: None,
             },
         ];
-        let items = history_to_items(&msgs);
+        let items = history_to_items(&msgs, None);
         let src: Vec<String> = items
             .iter()
             .flat_map(|m| match &m.kind {
@@ -16674,7 +16720,7 @@ mod image_display {
                 })),
             },
         ];
-        let items = history_to_items(&msgs);
+        let items = history_to_items(&msgs, None);
         let src: Vec<String> = items
             .iter()
             .flat_map(|m| match &m.kind {

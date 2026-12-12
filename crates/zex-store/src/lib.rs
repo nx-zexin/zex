@@ -20,6 +20,7 @@
 
 pub mod audit;
 pub mod automations;
+pub mod blob;
 pub mod grants;
 pub mod migrate;
 pub mod msg;
@@ -41,6 +42,8 @@ use zex_core::{Error, Result};
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// 图片等二进制的落盘仓库（与数据库同目录下的 `blobs/`）。
+    blobs: blob::BlobStore,
 }
 
 impl std::fmt::Debug for Store {
@@ -61,17 +64,27 @@ impl Store {
         }
         let conn =
             Connection::open(path).map_err(|e| Error::Store(format!("打开数据库失败: {e}")))?;
-        Self::from_conn(conn)
+        // 附件跟数据库放一起：整个 `~/.zex` 拷走或删掉时不会错位
+        let blobs = blob::BlobStore::new(
+            path.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("blobs"),
+        );
+        Self::from_conn(conn, blobs)
     }
 
     /// 内存数据库（测试用）。
     pub fn in_memory() -> Result<Self> {
         let conn =
             Connection::open_in_memory().map_err(|e| Error::Store(format!("建库失败: {e}")))?;
-        Self::from_conn(conn)
+        // 内存库没有所在目录，附件丢临时目录：测试里不关心它落在哪
+        let blobs = blob::BlobStore::new(
+            std::env::temp_dir().join(format!("zex-blobs-{}", std::process::id())),
+        );
+        Self::from_conn(conn, blobs)
     }
 
-    fn from_conn(conn: Connection) -> Result<Self> {
+    fn from_conn(conn: Connection, blobs: blob::BlobStore) -> Result<Self> {
         // WAL 提升并发读；busy_timeout 避免瞬时锁冲突直接报错
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| Error::Store(format!("设置 WAL 失败: {e}")))?;
@@ -84,7 +97,13 @@ impl Store {
 
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
+            blobs,
         })
+    }
+
+    /// 附件仓库（图片等二进制的落盘存储）。
+    pub fn blobs(&self) -> &blob::BlobStore {
+        &self.blobs
     }
 
     /// 借出连接执行一段操作。

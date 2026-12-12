@@ -1156,7 +1156,7 @@ impl Agent {
         if !self.cfg.extra_prompt.trim().is_empty() {
             system.push_str(&self.cfg.extra_prompt);
         }
-        let req = ChatRequest::new(self.history.clone())
+        let req = ChatRequest::new(Self::hydrate_images(&self.history, self.store.blobs()))
             .with_system(system)
             .with_tools(specs);
         ChatRequest {
@@ -1167,7 +1167,70 @@ impl Agent {
         }
     }
 
-    /// 发起一次流式请求，把增量推成事件，返回聚合结果。
+    /// 把历史里的图片引用展开成 base64，供发给模型。
+///
+/// 库里存的是 `blob:<sha256>`（图片本体在数据库同级的 `blobs/` 下），
+/// 而接口要的是图片数据本身。只在构造请求时展开，`req` 用完就随它
+/// 一起释放 —— 展开结果不写回 `history`，否则内存里又躺一份 14 MB 的 base64，
+/// 那正是这次要消灭的东西。
+///
+/// 展开失败的图片直接从这一轮请求里去掉，而不是把 `blob:xxx` 当成 base64
+/// 发出去：后者会被接口判成坏数据、拒掉**整个请求**，用户看到的是
+/// 「模型报错了」，而真正的原因只是某张图没了。
+fn hydrate_images(messages: &[Message], blobs: &zex_store::blob::BlobStore) -> Vec<Message> {
+    use zex_core::message::{ImageRef, Part};
+    use zex_store::blob::BlobStore;
+
+    messages
+        .iter()
+        .map(|m| match m {
+            Message::User { content } => {
+                // 没有引用就原样带走，避免无谓地重建内容
+                let has_ref = content
+                    .iter()
+                    .any(|p| matches!(p, Part::Image(img) if BlobStore::is_ref(&img.blob_id)));
+                if !has_ref {
+                    return m.clone();
+                }
+                let content = content
+                    .iter()
+                    .filter_map(|p| match p {
+                        Part::Image(img) if BlobStore::is_ref(&img.blob_id) => {
+                            match blobs.get_base64(&img.blob_id) {
+                                Ok(Some(b64)) => Some(Part::Image(ImageRef {
+                                    media_type: img.media_type.clone(),
+                                    blob_id: b64,
+                                })),
+                                Ok(None) => {
+                                    tracing::warn!(
+                                        target: "zex::image",
+                                        blob = %img.blob_id,
+                                        "图片文件不见了，这一轮跳过它"
+                                    );
+                                    None
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        target: "zex::image",
+                                        error = %e,
+                                        blob = %img.blob_id,
+                                        "读图片失败，这一轮跳过它"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        other => Some(other.clone()),
+                    })
+                    .collect();
+                Message::User { content }
+            }
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// 发起一次流式请求，把增量推成事件，返回聚合结果。
     async fn stream_once(
         &self,
         req: ChatRequest,
@@ -2064,6 +2127,105 @@ mod tests {
         agent.clear().unwrap();
         assert!(agent.history().is_empty());
         assert_eq!(store.count_messages(&sid).unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod hydrate_tests {
+    use super::*;
+    use zex_core::message::{ImageRef, Part};
+
+    /// 图片引用要换成 base64 才发得出去。
+    #[test]
+    fn expands_blob_ref_to_base64() {
+        let store = Store::in_memory().expect("建库");
+        // "abc" 的 base64 是 YWJj
+        let id = store.blobs().put(b"abc").expect("存图");
+        assert!(id.starts_with("blob:"), "落盘后应是引用，实际 {id}");
+
+        let history = vec![Message::User {
+            content: vec![
+                Part::Text { text: "看图".into() },
+                Part::Image(ImageRef {
+                    media_type: "image/png".into(),
+                    blob_id: id,
+                }),
+            ],
+        }];
+        let out = Agent::hydrate_images(&history, store.blobs());
+        let Message::User { content } = &out[0] else {
+            panic!("还该是用户消息");
+        };
+        let Some(Part::Image(img)) = content.get(1) else {
+            panic!("图片还在");
+        };
+        assert_eq!(img.blob_id, "YWJj", "展开后应是 base64 本身");
+        assert_eq!(img.media_type, "image/png");
+
+        // 原历史不能被改：改了就说明把 base64 写回内存了
+        let Message::User { content } = &history[0] else {
+            unreachable!()
+        };
+        let Some(Part::Image(orig)) = content.get(1) else {
+            unreachable!()
+        };
+        assert!(orig.blob_id.starts_with("blob:"), "原历史必须保持引用");
+    }
+
+    /// 旧数据里的内联 base64 原样通过，不该被当成引用去磁盘找。
+    #[test]
+    fn legacy_base64_passes_through() {
+        let store = Store::in_memory().expect("建库");
+        let history = vec![Message::User {
+            content: vec![Part::Image(ImageRef {
+                media_type: "image/png".into(),
+                blob_id: "iVBORw0KGgo=".into(),
+            })],
+        }];
+        let out = Agent::hydrate_images(&history, store.blobs());
+        let Message::User { content } = &out[0] else {
+            unreachable!()
+        };
+        let Some(Part::Image(img)) = content.first() else {
+            unreachable!()
+        };
+        assert_eq!(img.blob_id, "iVBORw0KGgo=");
+    }
+
+    /// 图片文件被删了：这一轮跳过它，别把 `blob:xxx` 当 base64 发出去。
+    ///
+    /// 后者会让接口判定坏数据、拒掉**整个**请求 —— 用户看到"模型报错"，
+    /// 而真正原因只是图没了。
+    #[test]
+    fn missing_file_drops_image_not_request() {
+        let store = Store::in_memory().expect("建库");
+        let history = vec![Message::User {
+            content: vec![
+                Part::Text { text: "还留着文字".into() },
+                Part::Image(ImageRef {
+                    media_type: "image/png".into(),
+                    // 造一个永远不存在的摘要
+                    blob_id: "blob:0000000000000000000000000000000000000000000000000000000000000000".into(),
+                }),
+            ],
+        }];
+        let out = Agent::hydrate_images(&history, store.blobs());
+        let Message::User { content } = &out[0] else {
+            unreachable!()
+        };
+        assert_eq!(content.len(), 1, "坏图该被丢掉，实际剩下 {content:?}");
+        assert!(matches!(&content[0], Part::Text { text } if text == "还留着文字"));
+    }
+
+    /// 没有图片的历史不该被无谓重建。
+    #[test]
+    fn text_only_history_untouched() {
+        let store = Store::in_memory().expect("建库");
+        let history = vec![Message::User {
+            content: vec![Part::Text { text: "纯文字".into() }],
+        }];
+        let out = Agent::hydrate_images(&history, store.blobs());
+        assert_eq!(out, history);
     }
 }
 
