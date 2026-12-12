@@ -536,15 +536,35 @@ impl MsgItem {
     }
 }
 
+/// 消息里的一张图。
+///
+/// 只记引用和媒体类型，**不扣着原始字节**。早先这里存的是
+/// `Arc<gpui::Image>`，而它带着完整的图片字节 —— 一个会话贴二十张截图
+/// 就是几百 MB 常驻内存，可那些图大多永远不会被滚到第二次。
+/// 现在字节在渲染到它时才从 blob 取，取过的留在 `image_cache` 里周转。
+#[derive(Clone, Debug)]
+struct MsgImage {
+    /// `blob:<sha256>`（新数据）或内联 base64（旧数据）。
+    blob_id: String,
+    /// 如 `image/png`。
+    media_type: String,
+}
+
+impl MsgImage {
+    /// 纹理缓存的键。
+    ///
+    /// 对引用本身取摘要：同一张图在多个会话里出现也是同一个键，只解一次。
+    fn key(&self) -> u64 {
+        image_id(self.blob_id.as_bytes())
+    }
+}
+
 #[derive(Clone)]
 enum MsgKind {
     /// 用户消息。
     User {
-        /// 随消息一起提交的图片。
-        ///
-        /// 存已构造的 `gpui::Image` 而不是每帧重解 base64：
-        /// 大图每帧解码会明显掉帧，而消息一旦加进来就不再变。
-        images: Vec<std::sync::Arc<gpui::Image>>,
+        /// 随消息一起提交的图片（只存引用，字节渲染时才取）。
+        images: Vec<MsgImage>,
     },
     Assistant,
     /// 连续的一串工具调用。
@@ -757,8 +777,8 @@ struct QueuedPrompt {
     text: String,
     /// 发给内核的图片引用。
     images: Vec<zex_core::message::ImageRef>,
-    /// 界面上画缩略图用。提交时就解码好了，省得轮到自己时再算一遍。
-    shown: Vec<std::sync::Arc<gpui::Image>>,
+    /// 界面上画缩略图用。
+    shown: Vec<MsgImage>,
     /// 是不是已经作为 steering 投给正在跑的那一轮了。
     ///
     /// `true` 的条目在收到 `SteerApplied` 后从队列里划掉；万一没等到回执
@@ -946,6 +966,13 @@ struct ChatView {
     /// `FollowMode::Tail`，新内容到达时自动贴底，切会话时 `reset`
     /// 即可，且是虚拟列表，几百条消息也不会卡。
     scroller: Entity<MessageScrollerState>,
+    /// 图片纹理的周转缓存。
+    ///
+    /// 消息里只留 `blob:` 引用，真正的字节在这里按需解码并限量保留：
+    /// 屏幕上同时看得到的就那几张，没必要把整个会话的图都扣在手里。
+    /// 用 `RefCell` 是因为渲染是 `&self`，而填缓存要改内容 ——
+    /// GPUI 是单线程的，不存在竞争。
+    image_cache: std::cell::RefCell<std::collections::VecDeque<(u64, std::sync::Arc<gpui::Image>)>>,
     running_tool: Option<String>,
     status: String,
     approval: Option<ApprovalRequest>,
@@ -1603,6 +1630,7 @@ impl ChatView {
             cancelling: false,
             queued: VecDeque::new(),
             scroller,
+            image_cache: std::cell::RefCell::new(std::collections::VecDeque::new()),
             rename_input,
             im_app_id,
             im_app_secret,
@@ -2695,16 +2723,14 @@ impl ChatView {
 
         // 图片进信息流：用户要看到自己发了什么，
         // 而不是只剩一句"请查看附件"。必须在 clear 之前取。
-        let shown_images: Vec<std::sync::Arc<gpui::Image>> = self
-            .attachments
+        // 缩略图只记引用：字节等消息真正画出来时再取（见 `image_for`）。
+        // 这里原本会把每张图都 base64 解码一遍再包成 `gpui::Image`，
+        // 而它的 `bytes` 会跟着消息一路活在内存里。
+        let shown_images: Vec<MsgImage> = images
             .iter()
-            .filter_map(|a| {
-                let bytes = base64_decode(a.image_b64.as_ref()?)?;
-                Some(std::sync::Arc::new(gpui::Image {
-                    id: image_id(&bytes),
-                    format: image_format_of(&a.media_type),
-                    bytes,
-                }))
+            .map(|r| MsgImage {
+                blob_id: r.blob_id.clone(),
+                media_type: r.media_type.clone(),
             })
             .collect();
         self.attachments.clear();
@@ -3648,7 +3674,7 @@ impl ChatView {
                     .update(cx, |st, cx| st.set_value(draft, window, cx));
                 // 整体替换而不是追加：切换会话是"换一个世界"，
                 // 旧消息一条都不该留下。
-                self.messages = history_to_items(&history, Some(self.store.blobs()));
+                self.messages = history_to_items(&history);
                 self.active_session = session.clone();
                 self.sessions = summaries_to_items(&sessions);
                 // 模型和模式是会话自己的属性：切过去就该是它原来的样子，
@@ -4366,7 +4392,40 @@ fn copy_context_menu(
     }
 }
 
+/// 图片纹理缓存最多留几张。
+///
+/// 屏幕高度就那么点，缩略图 120px 高，一屏最多看十来张；留 24 张
+/// 够来回滚动时不必反复读盘，又不至于把整个会话的截图扣在内存里。
+const IMAGE_CACHE_ENTRIES: usize = 24;
+
 impl ChatView {
+    /// 取一张图的纹理，必要时从磁盘读并解码。
+    ///
+    /// 消息里只存引用，字节在这里按需解码 —— 一个会话贴二十张截图，
+    /// 过去是二十份字节常驻（其中多数永远滚不到第二次），现在只有
+    /// 真的画出来的那几张在内存里周转。
+    fn image_for(&self, img: &MsgImage) -> Option<std::sync::Arc<gpui::Image>> {
+        let key = img.key();
+        {
+            let cache = self.image_cache.borrow();
+            if let Some((_, hit)) = cache.iter().rev().find(|(k, _)| *k == key) {
+                return Some(hit.clone());
+            }
+        }
+        let bytes = image_bytes(&img.blob_id, Some(self.store.blobs()))?;
+        let arc = std::sync::Arc::new(gpui::Image {
+            id: key,
+            format: image_format_of(&img.media_type),
+            bytes,
+        });
+        let mut cache = self.image_cache.borrow_mut();
+        cache.push_back((key, arc.clone()));
+        while cache.len() > IMAGE_CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        Some(arc)
+    }
+
     /// 渲染一条消息。
     ///
     /// `scale` 让子智能体面板（420px 窄栏）用略小一号的字，
@@ -4389,10 +4448,15 @@ impl ChatView {
                 if !images.is_empty() {
                     let mut row = div().flex().flex_wrap().gap_2();
                     for (i, img) in images.iter().enumerate() {
+                        // 解不开（文件被删了、旧数据坏了）就跳过这一格：
+                        // 一张坏图不该让整条消息渲染不出来
+                        let Some(source) = self.image_for(img) else {
+                            continue;
+                        };
                         row = row.child(
                             // 固定高度、限制最大宽度：原图尺寸各异，
                             // 按原始大小排会让信息流参差不齐
-                            gpui::img(gpui::ImageSource::Image(img.clone()))
+                            gpui::img(gpui::ImageSource::Image(source))
                                 .id(ElementId::Name(format!("user-img-{idx}-{i}").into()))
                                 .h(px(120.0))
                                 .max_w(px(240.0))
@@ -6555,7 +6619,7 @@ impl ChatView {
         match self.store.load_messages(&zex_core::SessionId::new(sid)) {
             Ok(rows) => {
                 let raw: Vec<zex_core::Message> = rows.into_iter().map(|m| m.message).collect();
-                self.automation_msgs = history_to_items(&raw, Some(self.store.blobs()));
+                self.automation_msgs = history_to_items(&raw);
             }
             Err(e) => self.status = format!("读取运行记录失败：{e}"),
         }
@@ -15499,10 +15563,7 @@ fn image_bytes(blob_id: &str, blobs: Option<&zex_store::blob::BlobStore>) -> Opt
     base64_decode(blob_id)
 }
 
-fn history_to_items(
-    msgs: &[zex_core::Message],
-    blobs: Option<&zex_store::blob::BlobStore>,
-) -> Vec<MsgItem> {
+fn history_to_items(msgs: &[zex_core::Message]) -> Vec<MsgItem> {
     use zex_core::Message;
     let mut out = Vec::new();
     for m in msgs {
@@ -15510,17 +15571,15 @@ fn history_to_items(
             Message::User { content } => {
                 // 历史里的图片也要回放：只留文字的话，
                 // 回看时完全不知道自己当时发了什么图
-                let images: Vec<std::sync::Arc<gpui::Image>> = content
+                // 只记引用，不解码：回看历史时把每张图都解一遍，
+                // 既慢又白占内存 —— 真正要看的永远只是屏幕上那几张
+                let images: Vec<MsgImage> = content
                     .iter()
                     .filter_map(|p| match p {
-                        zex_core::Part::Image(img) => {
-                            let bytes = image_bytes(&img.blob_id, blobs)?;
-                            Some(std::sync::Arc::new(gpui::Image {
-                                id: image_id(&bytes),
-                                format: image_format_of(&img.media_type),
-                                bytes,
-                            }))
-                        }
+                        zex_core::Part::Image(img) => Some(MsgImage {
+                            blob_id: img.blob_id.clone(),
+                            media_type: img.media_type.clone(),
+                        }),
                         _ => None,
                     })
                     .collect();
@@ -15712,7 +15771,7 @@ fn load_session_items(store: &zex_store::Store, session: &str) -> Vec<MsgItem> {
     let sid = zex_core::SessionId::from(session);
     let stored = store.load_messages(&sid).unwrap_or_default();
     let msgs: Vec<zex_core::Message> = stored.into_iter().map(|s| s.message).collect();
-    history_to_items(&msgs, Some(store.blobs()))
+    history_to_items(&msgs)
 }
 
 /// 运行模式对应的图标。
@@ -15927,7 +15986,7 @@ fn launch(cfg: zex_app::config::ResolvedConfig, cx: &mut gpui::App) {
     let models_by_provider = cfg.models.clone();
     let cwd_str = cwd.display().to_string();
     let store = Arc::new(agent.store().clone());
-    let history = history_to_items(agent.history(), Some(store.blobs()));
+    let history = history_to_items(agent.history());
     let tasks = load_tasks(agent.store());
     let handles = zex_app::spawn_core(agent, cfg.all_providers.clone(), cfg.provider_name.clone());
     let cmd_tx = handles.cmd_tx.clone();
@@ -16681,7 +16740,7 @@ mod image_display {
                 meta: None,
             },
         ];
-        let items = history_to_items(&msgs, None);
+        let items = history_to_items(&msgs);
         let src: Vec<String> = items
             .iter()
             .flat_map(|m| match &m.kind {
@@ -16720,7 +16779,7 @@ mod image_display {
                 })),
             },
         ];
-        let items = history_to_items(&msgs, None);
+        let items = history_to_items(&msgs);
         let src: Vec<String> = items
             .iter()
             .flat_map(|m| match &m.kind {
